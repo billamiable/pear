@@ -48,7 +48,6 @@ PEAR deploys with:
 
 ## News
 
-- [2026/11] We released [Qwen3.8-27B-PEAR-Fast](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-Fast) (and [NVFP4 version](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-Fast-NVFP4)), trained with a [length penalty](examples/models/qwen3_8_27b_pear/train/README.md#length-penalty) that **cuts the chain of thought length by ~60% without hurting accuracy**. With our [DFlash2 checkpoint](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-DFlash2) and megakernels, the NVFP4 version decodes at **1190 tokens/s** on one GB300 and **402 tokens/s** on one RTX 5090.
 - [2026/11] The model server now supports the [RTX PRO 6000](examples/models/qwen3_8_27b_pear/deploy/README.md#hardware), which holds the model's full 260k-token context on one GPU. With a megakernel, the NVFP4 model decodes at **264 tokens/s** with a bf16 KV cache and **276 tokens/s** with an FP8 KV cache.
 - [2026/11] PEAR now trains with [MTP speculative decoding](examples/models/qwen3_8_27b_pear/train/README.md#variables) by default, which makes **end-to-end training ~40% faster**.
 - [2026/11] We released a [DFlash2 checkpoint](https://huggingface.co/mit-han-lab/Qwen3.8-27B-PEAR-DFlash2) for Qwen3.8-27B-PEAR. With it, the NVFP4 model decodes at **921 tokens/s** on one GB300 and **262 tokens/s** on one RTX 5090.
