@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="PEAR 的仿真、推理与训练分段性能实验，涵盖 LIBERO、RoboDojo、L20 和 H20。">
+<title>PEAR 分段性能实验</title>
+<style>
+:root{color-scheme:light;--paper:#f6f5ef;--ink:#132321;--muted:#4a605c;--line:#d1dbd1;--green:#006956;--warn:#8b4a09}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.7 system-ui,sans-serif}
+main{width:min(100% - 2.5rem,64rem);margin:3rem auto 4rem}header{padding:0 0 2rem;border-bottom:1px solid var(--line)}
+h1,h2{line-height:1.2}h1{font-size:clamp(2.4rem,7vw,4.5rem);letter-spacing:-.05em;margin:.45rem 0 1rem}h2{margin:0 0 1rem;font-size:1.9rem}h3{margin:1.8rem 0 .45rem;font-size:1.22rem}
+.eyebrow{font:600 .85rem/1.4 ui-monospace,monospace;color:var(--green);margin:0}.lead{font-size:1.13rem;max-width:52rem;margin:0}
+summary{cursor:pointer;color:var(--green);font-weight:600}nav{display:flex;flex-wrap:wrap;gap:.7rem 1.25rem;margin-top:1.6rem}a{color:var(--green);text-underline-offset:.15em}
+section{padding:2rem 0;border-bottom:1px solid var(--line)}p{margin:.6rem 0 1rem}.note{color:var(--muted);font-size:.92rem}
+.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+caption{text-align:left;color:var(--muted);font-size:.88rem;padding-bottom:.4rem}
+th,td{text-align:left;padding:.62rem .72rem;border-bottom:1px solid var(--line);vertical-align:top}th{background:#e7eee5}
+td:nth-child(2),th:nth-child(2){min-width:7.5rem}code{font: .9em ui-monospace,monospace;overflow-wrap:anywhere}
+.callout{background:#e7eee5;border-left:.3rem solid var(--green);padding:.8rem 1rem;margin:1.1rem 0}
+.pending{border-color:var(--warn);background:#fff0d8}.num{white-space:nowrap}
+.timing-tree tbody th{background:transparent;font-weight:400}
+.timing-tree .timing-total>*{background:#e7eee5;font-weight:700}
+.timing-tree .timing-group th{padding-inline-start:1.35rem;font-weight:600}
+.timing-tree .timing-part th{padding-inline-start:2.6rem;color:var(--muted)}
+.timing-tree td{white-space:nowrap}
+.robodojo-timing{max-width:52rem}
+.robodojo-timing th:nth-child(n+2),.robodojo-timing td:nth-child(n+2){min-width:0}
+.robodojo-timing tbody .timing-divider{background:#dce8dc;font-weight:700}
+@media(max-width:40rem){main{margin-top:1.5rem}th,td{padding:.5rem}section{padding:1.65rem 0}}
+@media print{body{background:#fff}main{width:100%;margin:0}section{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="eyebrow">PEAR / 性能微测 · 2026-12-04 至 2026-12-07</p>
+<h1>仿真、推理与训练</h1>
+<p class="lead">PEAR 27B 在 LIBERO 与 RoboDojo 上的闭环采样和训练耗时。</p>
+<nav aria-label="报告目录"><a href="#robodojo-rollout">RoboDojo</a><a href="#libero-rollout">LIBERO</a><a href="#experiment-details">实验与复现</a><a href="#microbenchmarks">分段微测</a></nav>
+</header>
+<div id="followup">
+<section id="robodojo-rollout">
+<h2>RoboDojo · 闭环采样与训练</h2>
+<p>8 张 H20 推理，8 张 L20 仿真。并发 8 局共 189 轮，每局 12–31 轮，3 局成功、5 局达到步数上限。</p>
+<p class="note">第一列取最后结束一局的 30 轮平均。P50 和 P95 从全部 189 轮按单轮总耗时排序，分别取中位轮和第 95 百分位轮。缩进项加回上一级。</p>
+<div class="table-wrap"><table class="timing-tree robodojo-timing">
+<thead><tr><th scope="col">阶段（秒）</th><th scope="col">最后一局<br>30 轮平均</th><th scope="col">中位轮<br>P50</th><th scope="col">较慢轮<br>P95</th></tr></thead>
+<tbody>
+<tr class="timing-total"><th scope="row">单轮闭环总计</th><td>164.371</td><td>75.772</td><td>358.899</td></tr>
+<tr class="timing-group"><th scope="row">模型推理</th><td>163.353</td><td>74.978</td><td>357.946</td></tr>
+<tr class="timing-part"><th scope="row">准备模型输入</th><td>0.409</td><td>0.192</td><td>0.159</td></tr>
+<tr class="timing-part"><th scope="row">提交请求至首个 token</th><td>3.441</td><td>1.921</td><td>5.295</td></tr>
+<tr class="timing-part"><th scope="row">首个 token 至完整动作</th><td>159.503</td><td>72.865</td><td>352.492</td></tr>
+<tr class="timing-group"><th scope="row">仿真往返</th><td>1.018</td><td>0.794</td><td>0.953</td></tr>
+<tr class="timing-part"><th scope="row">服务端执行与取图</th><td>0.629</td><td>0.378</td><td>0.530</td></tr>
+<tr class="timing-part"><th scope="row">观测编码</th><td>0.365</td><td>0.394</td><td>0.397</td></tr>
+<tr class="timing-part"><th scope="row">其余往返开销</th><td>0.024</td><td>0.022</td><td>0.026</td></tr>
+</tbody>
+<tbody id="robodojo-batch-breakdown">
+<tr><th class="timing-divider" scope="rowgroup" colspan="4">从单轮到整批采样</th></tr>
+<tr class="timing-total"><th scope="row">整批采样墙钟</th><td colspan="3">5,185.00 秒（86 分 25 秒）</td></tr>
+<tr class="timing-group"><th scope="row">最后一局的交互循环</th><td colspan="3">30 轮 × 164.371 秒／轮 ≈ 4,931.12 秒</td></tr>
+<tr class="timing-part"><th scope="row">模型推理累计</th><td colspan="3">4,900.60 秒</td></tr>
+<tr class="timing-part"><th scope="row">仿真往返累计</th><td colspan="3">30.52 秒</td></tr>
+<tr class="timing-group"><th scope="row">启动、首帧与预热</th><td colspan="3">232.85 秒</td></tr>
+<tr class="timing-group"><th scope="row">其余未单独计时</th><td colspan="3">21.03 秒</td></tr>
+</tbody>
+<tbody id="trajectory-update">
+<tr><th class="timing-divider" scope="rowgroup" colspan="4">采样后切换到训练</th></tr>
+<tr class="timing-total"><th scope="row">GRPO 更新（1 步）</th><td colspan="3">1,213.39 秒（约 20 分 13 秒）</td></tr>
+<tr class="timing-group"><th scope="row">前向与 loss</th><td colspan="3">718.70 秒</td></tr>
+<tr class="timing-group"><th scope="row">反向与梯度裁剪</th><td colspan="3">493.77 秒</td></tr>
+<tr class="timing-group"><th scope="row">AdamW 更新</th><td colspan="3">0.92 秒</td></tr>
+</tbody>
+</table></div>
+<p class="note">采样与更新两段实测相加为约 <strong>1 小时 46 分 38 秒</strong>。训练数据读取、模型加载和分片另计。</p>
+</section>
+<section id="libero-rollout">
+<h2>LIBERO · 本机与远端仿真对照</h2>
+<h3>耗时总览</h3>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">指标</th><th scope="col">本机仿真</th><th scope="col">远端仿真</th></tr></thead>
+<tbody>
+<tr><th scope="row">推理部署</th><td>8 张 H20</td><td>8 张 H20</td></tr>
+<tr><th scope="row">仿真部署</th><td>H20 节点 CPU</td><td>L20 节点 CPU</td></tr>
+<tr><th scope="row">采样墙钟（每组并发 8 局）</th><td><strong>14 分 10 秒</strong></td><td><strong>13 分 30 秒</strong></td></tr>
+<tr><th scope="row">交互轮数</th><td>67 轮合计，每局 7–10 轮</td><td>67 轮合计，每局 7–10 轮</td></tr>
+<tr><th scope="row">单轮闭环（p50／p95）</th><td>28.05／167.89 秒</td><td>25.66／162.52 秒</td></tr>
+<tr><th scope="row">推理至完整动作（每轮 p50）</th><td>21.59 秒</td><td>21.63 秒</td></tr>
+<tr><th scope="row">仿真服务（每轮 p50）</th><td>5.25 秒</td><td>3.30 秒</td></tr>
+<tr><th scope="row">调用仿真至返回观测（每轮 p50）</th><td>5.41 秒</td><td>3.41 秒</td></tr>
+</tbody>
+</table></div>
+<p class="note">两组都只跑闭环采样，未做参数更新。</p>
+<p class="note">采样墙钟按整批 8 局计，推理和仿真取每轮耗时的中位数。仿真往返已包含仿真服务。</p>
+<p>固定 8 张 H20 做推理，只切换运行 LIBERO 的 CPU 节点。两边各跑 8 局，67 轮的模型输出、动作和返回观测逐项一致，全部成功。</p>
+<h3>轮数与整批耗时</h3>
+<p>本机和远端平均每局 <strong>8.4 轮</strong>，两组最后结束的都是第 1 局（9 轮）。下表用最后结束那一局的实测平均轮耗时对齐整批墙钟。</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">部署</th><th scope="col">最后结束一局的交互耗时</th><th scope="col">逐轮计时之外</th><th scope="col">整批耗时</th></tr></thead>
+<tbody>
+<tr><th scope="row">本机 CPU</th><td>9 轮 × 84.66 秒</td><td>88.06 秒</td><td>约 850 秒</td></tr>
+<tr><th scope="row">远端 CPU</th><td>9 轮 × 81.31 秒</td><td>78.19 秒</td><td>约 810 秒</td></tr>
+</tbody>
+</table></div>
+<p class="note">整批墙钟取决于最后结束的一局。逐轮 P50 描述典型一轮，估算一局总耗时还要考虑少数特别长的轮次。</p>
+<h3>单轮闭环分解</h3>
+<p class="note">本机和远端各按各自 67 轮的总耗时排序，各取中位轮，缩进项逐级相加。两列对应的轮次不同。</p>
+<div class="table-wrap"><table class="timing-tree">
+<thead><tr><th scope="col">阶段（秒）</th><th scope="col">本机中位轮</th><th scope="col">远端中位轮</th></tr></thead>
+<tbody>
+<tr class="timing-total"><th scope="row">单轮闭环总计</th><td>28.046</td><td>25.664</td></tr>
+<tr class="timing-group"><th scope="row">模型推理</th><td>23.179</td><td>21.784</td></tr>
+<tr class="timing-part"><th scope="row">准备模型输入</th><td>0.025</td><td>0.153</td></tr>
+<tr class="timing-part"><th scope="row">提交请求至首个 token</th><td>1.759</td><td>2.158</td></tr>
+<tr class="timing-part"><th scope="row">首个 token 至完整动作</th><td>21.395</td><td>19.473</td></tr>
+<tr class="timing-group"><th scope="row">仿真往返</th><td>4.867</td><td>3.880</td></tr>
+<tr class="timing-part"><th scope="row">服务端执行与取图</th><td>4.717</td><td>3.778</td></tr>
+<tr class="timing-part"><th scope="row">观测编码</th><td>0.144</td><td>0.087</td></tr>
+<tr class="timing-part"><th scope="row">其余往返开销</th><td>0.006</td><td>0.015</td></tr>
+</tbody>
+</table></div>
+<details><summary>批次对照与各阶段独立分位数</summary>
+<p class="note">这里对每个阶段独立排序，用于比较本机和远端的服务耗时分布。</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">指标</th><th scope="col">H20 本机 CPU</th><th scope="col">L20 节点 CPU</th></tr></thead>
+<tbody>
+<tr><th scope="row">八局批次墙钟</th><td>850 s</td><td>810 s</td></tr>
+<tr><th scope="row">完成轨迹／小时</th><td>33.88</td><td>35.56</td></tr>
+<tr><th scope="row">完整动作等待 p50／p95</th><td>21.59／161.97 s</td><td>21.63／159.64 s</td></tr>
+<tr><th scope="row">仿真服务 p50／p95</th><td>5.25／6.24 s</td><td>3.30／3.80 s</td></tr>
+<tr><th scope="row">PNG 编码 p50</th><td>0.146 s</td><td>0.093 s</td></tr>
+<tr><th scope="row">剩余往返开销 p50</th><td>0.006 s</td><td>0.011 s</td></tr>
+<tr><th scope="row">调用往返 p50／p95</th><td>5.41／6.37 s</td><td>3.41／3.88 s</td></tr>
+<tr><th scope="row">等待下一观测占交互时间</th><td>9.96%</td><td>6.57%</td></tr>
+</tbody>
+</table></div>
+</details>
+<p>远端整批快 <strong>40 秒</strong>。仿真服务每轮中位数少约 2 秒，编码和通信的差异小得多。仿真服务涵盖环境重建、历史回放、动作执行和取图，闭环日志对这些内部环节只记录合计。</p>
+<details><summary>配对与轨迹校验细节</summary>
+<p>八个配对的远端局都更早完成，单局相差 23.29–44.19 s，中位数 27.74 s。两台 CPU 主机的仿真服务时间解释了大部分部署差值。首帧的调用往返中位数为 5.59／3.87 s。</p>
+
+<p class="callout">两组均用八张 H20 推理，各采样八局。仿真分别运行在 H20 节点本机 CPU 和 L20 节点远端 CPU。两组闭环均用于采样对照，没有接参数更新。</p>
+<h3>本机闭环采样</h3>
+<p>八张 H20 与本机 CPU 并发运行八局，八局均以奖励 1 结束。批次墙钟 850 s，折合 33.88 局／小时，包含副本加载、预热和收尾。各局 7–10 轮，完整序列 11,235–23,252 token，生成 5,853–17,250 token。67 轮的首 token、完整动作、仿真服务、PNG 编码和调用往返中位数为 0.74、21.59、5.25、0.15 和 5.41 s。完整动作 p95 为 161.97 s，最慢一轮 362.88 s。整卡显存峰值 86.50 GiB，等待下一观测占交互时间约 10.0%。八局的采样数据已通过训练读取校验，67 个逐轮采样 seed 各不相同。此组奖励无方差，按 GRPO 配方过滤。</p>
+<p class="note">第一局就检查能否保存供训练读取的数据。每局保留任务与初始状态、采样参数、模型 revision、各轮图像和状态、上下文与生成 token、生成掩码、逐 token 采样 logprob、score centering 所需的 top-32 token ID 和 logprobs，以及环境终局奖励。确认日志中的 token、概率和掩码一一对齐。<a href="../../examples/eval/README.md">PEAR 评测入口</a> · <a href="https://arxiv.org/pdf/2611.18562v2#page=9">论文 §4.6</a></p>
+
+<h3>八组配对结果</h3>
+<p>两组均为八张 H20 推理，保持 checkpoint、任务、初始状态和逐轮采样 seed 一致，区别是由 H20 节点本机 CPU 或 L20 节点远端 CPU 运行 LIBERO。八组首帧和初始机器人状态逐组一致。全部 67 对交互的输入 token、生成 token、动作、返回状态和双路图像逐项一致，八组均获得奖励 1。</p>
+</details>
+<details>
+<summary>LIBERO 轨迹的两卡前向验收</summary>
+<p>训练入口已用成功的 LIBERO 完整轨迹做两卡前向验收。FSDP2、FP32 主权重、BF16 计算和 FP32 梯度归约，使用真实的 17,083-token 序列与其中 8,597 个生成位置。两 rank 的逐生成位置归一化目标值均为 20.37318。最慢 rank 加载与分片 27.57 s，前向及 score centering 目标计算 145.56 s，前向预留显存峰值 64.04 GiB。这次验收只执行前向。</p>
+</details>
+</section>
+<section id="experiment-details">
+<h2>实验范围与复现</h2>
+<details><summary>RoboDojo 原始采样与训练记录</summary>
+<details><summary>采样细节</summary>
+<p>八个 RoboDojo App 并发启动时，全部返回三路相机初始观测。Kit 就绪之后，初始化场景并收到首批观测的往返用时 90.0–143.5 s。启动期间一次采样显示，每个容器占用 12.31–13.58 GiB RAM，八个容器合计约 104.5 GiB。</p>
+<p>八张 H20 加八张 L20 的闭环批次完成八局，同一任务与初始状态下 3 局成功、5 局达到仿真步数上限，奖励分别为 1 与 0。批次墙钟 5,185 s，折合 5.55 局／小时。各局 12–31 轮，完整序列 50,738–153,015 token，生成 36,904–119,686 token。189 轮的首 token、完整动作、仿真服务、PNG 编码和调用往返中位数为 2.09、74.79、0.53、0.39 和 0.94 s。完整动作 p95 为 357.79 s，最长一轮 629.78 s。整卡显存峰值 87.80 GiB。按完整动作等待、输入处理和仿真调用的总和计算，等待下一观测占 0.82%。这组混合奖励轨迹用于长序列训练。</p>
+<p class="note"><a href="../../examples/eval/eval_robodojo.sh">RoboDojo 评测脚本</a> · <a href="../../scripts/start_ray_node.sh">节点角色和 Ray 入口</a></p>
+
+</details>
+<h3>训练 · 八张 H20 做一次真实长轨迹离线更新</h3>
+<p>采样结束后，用同一组 8 张 H20 对这 8 条完整轨迹做了一步全参数 GRPO 更新。首次反向显存溢出，启用 MLP 分块并保留激活卸载后成功。</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">重试阶段</th><th scope="col">最慢 rank 墙钟</th><th scope="col">峰值已分配</th><th scope="col">峰值预留</th></tr></thead>
+<tbody>
+<tr><th scope="row">读取与准备</th><td>3.70 s</td><td>0.67 GiB</td><td>0.69 GiB</td></tr>
+<tr><th scope="row">加载与分片</th><td>45.96 s</td><td>18.32 GiB</td><td>18.98 GiB</td></tr>
+<tr><th scope="row">前向与 loss</th><td>718.70 s</td><td>43.84 GiB</td><td>48.88 GiB</td></tr>
+<tr><th scope="row">反向与梯度裁剪</th><td>493.77 s</td><td>83.48 GiB</td><td>93.48 GiB</td></tr>
+<tr><th scope="row">AdamW</th><td>0.92 s</td><td>52.87 GiB</td><td>89.97 GiB</td></tr>
+</tbody>
+</table></div>
+<p class="note">前向、反向与 AdamW 各阶段的最慢 rank 耗时合计 <strong>1,213.39 秒</strong>，读取和加载另计。</p>
+<details><summary>轨迹长度、显存与重试设置</summary>
+<p>用上面 RoboDojo 批次的 <strong>3 条成功、5 条失败</strong>的完整轨迹和环境终局奖励计算 GRPO advantage。全成或全败的组按原配方过滤后重采。释放推理副本，再用同一批八张 H20 做一次全参数更新。按实际保存的采样概率应用 score centering，并记录所用的并行和 loss 配置。</p>
+<p>记录每局完整序列及生成 token 数、前向和 loss、反向和梯度裁剪、AdamW 的耗时、显存峰值及优化器是否完成一步。用这些数字对照之前 1,076-token 序列的 <strong>19.25 秒</strong>微测。如果完整轨迹超预算，记录失败时的长度和显存，单独标注任何截短或更小配置的结果。这里验证的是 1 组 × 8 局的离线更新，论文配方每步使用过滤后的 128 组。<a href="../../examples/models/qwen3_8_27b_pear/train/README.md">训练配方</a> · <a href="https://arxiv.org/pdf/2611.18562v2#page=15">论文附录 A</a></p>
+
+<p>正式训练入口按每条序列的 BF16 层输入估算激活空间，并与分片权重加载后的可用显存比较。最长的 153,015-token 轨迹，仅 64 个文本块的输入就估算需要 93.39 GiB，因此安排用 pinned 主机内存保存模型主干的激活，并在反向读取。八 rank 这部分激活合计估算 473.39 GiB，测试节点当时可用主机内存约 1.9 TiB。分块输出层保留在 GPU 上。上述数字是容量估算。八卡训练已读取全部 8 条完整轨迹与 564,070 个生成 token，最慢 rank 的数据准备和权重加载分片分别为 3.22 s 和 69.28 s，加载阶段每 rank 的最大 RSS 为 151.92 GiB。分片后最长序列所在 H20 的激活可用预算为 80.46 GiB，八个 rank 均启用主机内存卸载。</p>
+<p>首次八卡训练保留完整轨迹并启用主机内存卸载。训练使用 FSDP2、Torch 2.9.1 + CUDA 12.6、Transformers 5.26.0、SDPA 和 flash-linear-attention 0.6.1，因果卷积回退到 PyTorch 参考实现。八 rank 完成前向和 loss，最慢 rank 为 688.77 s，前向峰值为 43.91 GiB 已分配、63.84 GiB 预留。反向在最长 153,015-token 序列的 rank 申请 4.96 GiB 时触发 CUDA OOM，该 rank 峰值为 82.13 GiB 已分配、89.28 GiB 预留，设备当时剩余 4.44 GiB。此次试跑在 AdamW 前结束。4.96 GiB 与该长度下一块完整 BF16 文本 MLP 中间张量的大小一致，错误栈只定位到反向。重试保留相同序列、奖励和 loss，设定 <code>--mlp-token-chunk-size 8192</code>、<code>--offload-activations</code> 和 <code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code>。分块实现已通过小规模输出及梯度对照。</p>
+
+<p>分块重试用 FSDP2 将参数、梯度和 AdamW 状态分片到八张 H20。每 rank 读取一条完整轨迹。主权重和梯度归约为 FP32，前后向计算为 BF16。用同组真实终局奖励计算 GRPO advantage，并按实际生成位置的采样 top-32 logprobs 应用 score centering。目标按 564,070 个生成 token 归一化，初始学习率为 1e-6。</p>
+<table>
+<thead><tr><th scope="col">Rank</th><th scope="col">完整序列 token</th><th scope="col">生成 token</th><th scope="col">实际奖励</th></tr></thead>
+<tbody>
+<tr><th scope="row">0</th><td>153,015</td><td>119,686</td><td>0</td></tr>
+<tr><th scope="row">1</th><td>73,924</td><td>56,834</td><td>1</td></tr>
+<tr><th scope="row">2</th><td>120,916</td><td>90,815</td><td>0</td></tr>
+<tr><th scope="row">3</th><td>52,897</td><td>37,978</td><td>1</td></tr>
+<tr><th scope="row">4</th><td>92,096</td><td>57,655</td><td>0</td></tr>
+<tr><th scope="row">5</th><td>50,738</td><td>36,904</td><td>1</td></tr>
+<tr><th scope="row">6</th><td>98,798</td><td>64,344</td><td>0</td></tr>
+<tr><th scope="row">7</th><td>133,210</td><td>99,854</td><td>0</td></tr>
+</tbody>
+</table>
+<p>八个 rank 各完成一步 AdamW，1,184 个可训练参数张量均建立 step 为 1 的优化器状态。八个 rank 检查的 FP32 主权重样本均有变化。裁剪前梯度范数为 1.14515。前向到更新各阶段最慢 rank 时间相加为 <strong>1,213.39 s（约 20.22 分钟）</strong>。重试每 rank 最大 RSS 为 152.60 GiB，15 秒采样的整机可用内存最低约 1,121 GiB，单卡设备显存采样最高 97,338 MiB。原 1,076-token 微测的 19.25 s 对应不同序列、奖励和训练配置，各自用于评估对应负载的可行性。</p>
+
+</details>
+</details>
+<p>这些结果覆盖本次固定任务和初始状态的闭环分段，以及一组真实奖励的离线更新。逐轮原始记录和分段日志保留在实验机。在线权重同步、等待有效 GRPO 组、训练收敛和稳态吞吐需要单独实测。</p>
+<details>
+<summary>运行环境、单局试跑与复现命令</summary>
+<h3>运行环境与跨节点预检</h3>
+<p>仿真与动作协议基于 fork 合并提交 <code>5d9ba64</code>（官方 <code>dfcd661</code>）。最新锁定的 CUDA 13.2.75 在 H20 R560 上调用 <code>cudaGetDeviceCount</code> 返回 35，先用 Torch 2.9.1 + CUDA 12.6、Transformers 5.26.0 建立基线，再验证 vLLM 0.32.0 + Torch 2.13.0 + CUDA 12.9 的闭环。vLLM 环境的 Transformers 为 5.19.0，离线训练继续使用 5.26.0，两边的输入在真实轨迹上逐 token 核对。模型为官方 <code>mit-han-lab/Qwen3.8-27B-PEAR</code> BF16，revision <code>65176e435e5fa80a059ebfafaf8215e6ad00a83e</code>。旧 32-token 微测仅显式开启 thinking，通过当时模板证实默认 <code>xhigh</code>。本轮请求显式传入 <code>xhigh</code>，并验证渲染文本。</p>
+<p>两台节点均为双路 Intel Xeon Platinum 8462Y+，每节点 64 物理核、128 逻辑 CPU。跨节点桥通过 SSH 传送 JSON 和 PNG，并单列仿真处理、PNG 编码和调用往返。预检中，L20 CPU LIBERO 返回双相机，首次本地服务约 3.60 s、H20 调用方约 3.74 s。L20 RoboDojo 返回三相机并执行一条固定动作，服务约 1.12 s、PNG 编码约 0.36 s、H20 调用方约 1.51 s。这两次是连通性试次，xhigh 闭环和控制相同轨迹的重复测量另行统计。</p>
+
+<p>补测的 LIBERO 进程使用 Python 3.10.22、MuJoCo 3.2.3、robosuite 1.4.0 和 CPU Torch 2.13.0。RoboDojo 使用 <code>robodojo:cuda12.8</code>，镜像大小约 24.6 GiB，运行时为 Python 3.11.18、Isaac Sim 5.1.0.0、Isaac Lab 0.54.3 和 Torch 2.7.0 + CUDA 12.8。单 App 运行中一次采样的容器 RAM 为 12.64 GiB、L20 用量为 7.51 GiB。试跑期间 H20 和 L20 节点的工作盘剩余约 221 GiB、2.0 TiB。</p>
+
+<h3>LIBERO 单局试跑</h3>
+<p>前四轮均由模型自然生成完整动作，仿真共执行 58 个底层动作。前三轮的保存文件已逐项核对生成 token、mask、采样 logprob 和 top-32。此参考局最终执行 8 轮、107 个底层动作，以奖励 1 结束，共生成 7,337 token，从启动到终局用时 3,085.98 s。</p>
+<table>
+<thead><tr><th scope="col">轮次</th><th scope="col">输入／输出／思考 token</th><th scope="col">首 token</th><th scope="col">完整动作</th><th scope="col">仿真服务／往返</th><th scope="col">预留显存峰值</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>1,044／2,545／2,486</td><td>69.24 s</td><td>954.58 s</td><td>4.57／4.73 s</td><td>51.67 GiB</td></tr>
+<tr><th scope="row">2</th><td>4,209／292／234</td><td>22.49 s</td><td>125.42 s</td><td>4.87／5.03 s</td><td>52.31 GiB</td></tr>
+<tr><th scope="row">3</th><td>5,121／247／187</td><td>32.21 s</td><td>118.90 s</td><td>5.23／5.40 s</td><td>52.82 GiB</td></tr>
+<tr><th scope="row">4</th><td>5,987／468／411</td><td>42.95 s</td><td>206.48 s</td><td>5.54／5.70 s</td><td>53.01 GiB</td></tr>
+</tbody>
+</table>
+<p>同进程固定 64-token 对照中，首轮的首 token 后约 2.81 token/s。热态未记分约 18.75 token/s，热态保持逐 token 记分约 19.22–19.28 token/s。64-token 数据是短请求探针。另一次强制定长的 Torch 解码输出 3,200 token，首 token 11.23 s，总生成 1,127.45 s，首 token 后约 2.87 token/s。Torch 试跑将 64-token 预热单独计时并重置采样 seed。另用 vLLM 0.32.0 + CUDA 12.9 eager 对真实双图 fixture 做定长预检，输入 1,044 token、输出 1,024 token，含 top-32 的热请求用时 43.04 s。两种定长预检都未执行环境动作。</p>
+<p>将同一局前三条真实动作按原顺序分别在 H20 本机 CPU 和 L20 远端 CPU 重放。每轮的底层控制序列和返回的机器人状态完全相同。三轮仿真服务／调用往返中位数分别为本机 5.07／5.22 s、远端 2.85／2.95 s。返回各包含双相机观测，PNG 编码中位数分别为 0.14 s、0.10 s。这个小样本包含两台主机各自的仿真性能，往返差值只描述本次部署。</p>
+
+<h3>兼容版 vLLM 闭环预检</h3>
+<p>同一 BF16 checkpoint 在 H20 上使用 vLLM 0.32.0 eager，单副本占一张卡，显存预算比例 90%。从真实 LIBERO 观测自然生成并执行了前三条动作。64-token 预热 4.20 s，单独记时。vLLM 首 token 取引擎请求统计，完整动作用调用方墙钟，显存为 NVML 采样的整卡用量，包含预分配 KV cache。</p>
+<table>
+<thead><tr><th scope="col">轮次</th><th scope="col">输入／输出／思考 token</th><th scope="col">首 token</th><th scope="col">完整动作</th><th scope="col">仿真服务／往返</th><th scope="col">整卡显存峰值</th></tr></thead>
+<tbody>
+<tr><th scope="row">1</th><td>1,044／1,530／1,472</td><td>0.21 s</td><td>64.14 s</td><td>4.74／4.91 s</td><td>84.16 GiB</td></tr>
+<tr><th scope="row">2</th><td>3,194／1,015／957</td><td>1.17 s</td><td>44.22 s</td><td>4.60／4.74 s</td><td>84.39 GiB</td></tr>
+<tr><th scope="row">3</th><td>4,829／579／520</td><td>0.86 s</td><td>25.61 s</td><td>4.91／5.05 s</td><td>84.39 GiB</td></tr>
+</tbody>
+</table>
+<p>适配器按原始生成 token 续接历史，vLLM 展开每张图像占位符后会逐轮核对整个输入 token 序列。每个生成位置保留实际采样概率和 top-32。训练读取前三轮得到 5,408 个序列 token，其中 3,124 个为实际生成位置，六张图像和 token 序列已核对。上表列出首三个交互。此局以成功结束，奖励 1，从启动到终局 512.51 s，共 13 轮和 128 个底层动作。训练读取了完整的 17,083-token 序列，其中 8,597 个为实际生成，26 张图像全部对齐。13 轮中位首 token 0.82 s，完整动作 23.37 s，仿真服务 5.90 s，调用往返 6.04 s。按生成、输入处理与仿真调用总和计算，本局约 17.0% 的交互时间用于等下一观测。</p>
+
+<p>将这局全部 13 条动作配对重放。两台节点的 128 个底层动作、逐轮机器人状态、PNG 字节哈希、终局标记和成功结果完全一致。仿真服务／PNG 编码／调用往返中位数，本机为 5.98／0.14／6.11 s，远端为 3.60／0.09／3.70 s。分别扣去服务和编码后，剩余往返中位数为本机 2.86 ms、远端 7.80 ms，仍包含序列化、进程间通信和传输。仿真服务时间解释了大部分部署差值。</p>
+<p>RoboDojo 采用同一 vLLM 后端在 H20 生成，L20 的 Isaac Sim App 执行动作。首轮输入含三路 640 × 480 RGB，共 1,906 token。自然输出 5,239 token，其中思考 5,123 个。首 token 0.25 s，完整动作 211.52 s，执行一条底层动作后收到下一观测。仿真服务 0.84 s，PNG 编码 0.39 s，调用往返 1.25 s，响应 1,498,552 字节。整卡显存峰值 84.37 GiB。该轮的图像、token、生成掩码、采样概率和 top-32 已核对。第二轮输入 8,229 token，自然输出 11,903 token，其中思考 11,792 个。完整动作用时 469.04 s，仿真服务 0.45 s，调用往返 0.87 s。训练读取两轮共 20,132 个序列 token，其中 17,142 个为模型生成，并核对了六张图像。</p>
+<p>RoboDojo 试跑最终以奖励 1 成功结束，从启动到终局耗时 1,818.08 s。15 轮执行 15 个底层动作，完整序列 57,724 token，其中 40,649 个是模型生成。训练读取已核对 45 张图像、对应的 token、掩码和采样概率。15 轮的首 token、完整动作、仿真服务、PNG 编码和调用往返中位数分别为 1.49、43.88、0.53、0.37 和 0.87 s，H20 整卡用量峰值 87.35 GiB。按与 LIBERO 单局相同的口径，约 0.94% 的交互时间用于等下一观测。两种试跑的任务和动作粒度不同，分别用于判断各自的耗时构成。</p>
+
+<h3>闭环实验步骤</h3>
+<h4>LIBERO</h4>
+<ol>
+<li>检查原 32-token 微测的脚本或日志，确认 chat template 实际收到的推理档位。找不到记录就标注未知。新测试用官方 PEAR BF16 checkpoint，记录权重 revision，并在实际生成请求和日志中确认启用 thinking、使用 <code>xhigh</code>。</li>
+<li>八张 H20 各运行一个推理副本，每个副本负责一局。八个 LIBERO 环境在同一台 H20 节点的 CPU 上运行。用同一任务、同一初始状态做 8 次独立采样。在扩到八局前，先验收一局能完成多轮交互、动作解析和轨迹保存，并确认长历史显存能撑住。</li>
+<li>每轮传入真实 RGB、机器人状态和累计历史，按正常停止条件自然生成完整动作 JSON。记录实际输入及输出 token、可分离时的思考 token、首 token、完整动作就绪、仿真执行到下一观测的时间和显存峰值。记录每局成败及结束原因。固定生成 3,200 token 可以作为解码对照，真实闭环使用实测输出长度。</li>
+</ol>
+<h4>RoboDojo 与跨节点对照</h4>
+<ol>
+<li>先用 <strong>1 张 H20 跑 PEAR + 1 张 L20 跑 1 个 Isaac Sim App</strong>，在已测过的 <code>align_blocks</code> 布局上跑一局，验收三路 RGB、状态、动作、终局奖励和训练轨迹都能跨节点传递。优先复用 PEAR 的 RoboDojo adapter。若 H20 的 CUDA 13 驱动问题仍在，用已验证的 CUDA 12.6 推理路径联调，记录实际后端和任何接口改动。</li>
+<li>单局通过后，扩到 <strong>8 张 H20 + 8 张 L20</strong>，每张 H20 一个副本，每张 L20 一个 App。同任务、同初始状态独立采 8 局，沿用第 1 项的轨迹格式。记录完整动作等待、仿真服务时间、远端调用往返和八局吞吐。分别记录仿真服务端处理和调用方计时，避免把序列化及排队都算成网络传输。</li>
+<li><strong>跨节点联调通过后，补做 LIBERO 仿真位置对照。</strong> 推理固定在同一组 H20。用相同任务、布局、仿真器配置、worker 数和采样设置，对照 <strong>H20 节点本机 CPU</strong> 与 <strong>L20 节点远端 CPU</strong>。两边都用 CPU 跑 LIBERO，L20 GPU 用于本节的 RoboDojo。先用同一段录制动作重放对照仿真和调用开销，再在八局并发下记录模型等观测、调用往返和完成轨迹/小时。记录两台主机的 CPU 配置，注明这个对照衡量的是本机和远端部署的总差异。</li>
+</ol>
+<h3>补测复现入口</h3>
+<p>从仓库根目录运行。<code>PEAR_WEIGHTS</code> 指向文中 revision 的本地 BF16 snapshot，<code>LIBERO_WORK</code> 指向 <code>scripts/install.sh libero</code> 的工作目录，<code>RUNS</code> 指向实验输出目录。以下为 LIBERO 本机矩阵使用兼容版 vLLM 时的第一个副本。其余副本各用一张 H20，并将输出后缀和 seed 增量设为卡序号。正式批次从每局 seed 派生独立的逐轮采样 seed，日志逐轮保留实值。Torch 参考路径使用 <code>--engine transformers</code>。</p>
+<pre><code>CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 PYTHONPATH=. HF_HUB_OFFLINE=1 \
+  python scripts/profile/closed_loop_rollout.py --engine vllm --weights &quot;$PEAR_WEIGHTS&quot; \
+  --output &quot;$RUNS/local8-0&quot; --seed 20261210 --location libero-local \
+  --env &#x27;{&quot;suite&quot;:&quot;libero_spatial&quot;,&quot;task_id&quot;:0,&quot;trial_id&quot;:0}&#x27; \
+  --context 256000 --warmup-decode-tokens 64 -- \
+  bash scripts/profile/closed_loop_sim.sh libero &quot;$RUNS/local8-0/env/simulator.log&quot;</code></pre>
+<p>远端 LIBERO 保留 task、trial、seed 和采样设置，通过 SSH 启动目标节点上同版本的 <code>closed_loop_sim.sh libero</code>。RoboDojo 改用 <code>--context 160000</code>，环境参数为 <code>{"task_name":"align_blocks","config_name":"arx_x5","layout_set":0,"layout_id":0,"random_seed":0}</code>。在 L20 上用 <code>closed_loop_sim.sh robodojo &lt;log&gt; &lt;gpu&gt;</code> 启动 Kit，指定 <code>ROBO_ASSETS</code>、<code>ROBO_EXTS</code> 和镜像 <code>robodojo:cuda12.8</code>。每进程一个场景，容器上限 12 逻辑 CPU、64 GiB RAM 和 8 GiB 共享内存。PEAR 用 <code>--device cpu</code> 启动 App，RoboDojo 场景初始化再通过 PhysX 接口启用 GPU 物理。</p>
+<p>用 <code>closed_loop_replay.py --trajectory &lt;episode&gt; -- &lt;sim_command&gt;</code> 重放同一记录。<code>events.jsonl</code> 与每轮 <code>turn-*.pt</code>、PNG 保存在实验机，<code>summarize_closed_loop.py &lt;run_root&gt;</code> 输出不含图片和提示词的统计。成功重试使用以下训练命令。训练环境安装前述 Torch、Transformers 和 flash-linear-attention 版本。</p>
+<pre><code>OMP_NUM_THREADS=2 PYTHONPATH=. HF_HUB_OFFLINE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  torchrun --standalone --nproc-per-node=8 scripts/profile/closed_loop_train.py \
+  --weights "$PEAR_WEIGHTS" --offload-activations --mlp-token-chunk-size 8192 "$RUNS/robo8-"{0..7}</code></pre>
+
+</details>
+</section>
+</div>
+<section id="microbenchmarks">
+<h2>分段微测</h2>
+<details><summary>展开仿真、推理和训练微测</summary>
+<section id="sim">
+<h2>仿真微测</h2>
+<h3>LIBERO · MuJoCo CPU</h3>
+<p>在 L20 节点 CPU 上运行 PEAR 原版 LIBERO。固定 <code>libero_spatial</code>、task 0、trial 0、16 步回放历史和相同工具动作。每调用执行 5 个原生控制步，返回两张 512 × 512 RGB。计时包括本地 pipe 和序列化。</p>
+<div class="table-wrap"><table>
+<caption>热态并发微测。1、4 worker 每进程 10 次，8、16 每进程 4 次，32 每进程 5 次。</caption>
+<thead><tr><th scope="col">CPU worker</th><th scope="col">工具调用／秒</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">进程合计 PSS</th></tr></thead>
+<tbody><tr><td>1</td><td>0.36</td><td>2.754 s</td><td>2.805 s</td><td>—</td></tr>
+<tr><td>4</td><td>1.33</td><td>2.992 s</td><td>3.091 s</td><td>—</td></tr>
+<tr><td>8</td><td>2.45</td><td>3.111 s</td><td>3.343 s</td><td>10.10 GiB</td></tr>
+<tr><td>16</td><td>4.43</td><td>3.335 s</td><td>3.677 s</td><td>20.67 GiB</td></tr>
+<tr><td>32</td><td>8.15</td><td>3.697 s</td><td>3.977 s</td><td>40.38 GiB</td></tr></tbody>
+</table></div>
+<p>单进程热态的 0／16／64／128 步历史对应 2.674／2.772／3.381／4.159 s 中位数。插桩显示每轮重建和 reset 约 2.27 s，128 步无渲染回放约 1.6 s，新动作控制约 0.07 s。固定场景里的重建和回放值得优先优化。已有文件缓存的几次复跑中，子进程 ready 约 0.73–0.78 s，首条带动作调用约 3.87–4.09 s。安装环境、资产与缓存共约 5.8 GiB。</p>
+<h3>RoboDojo · Isaac Sim / Isaac Lab</h3>
+<p>用 PEAR 的 RoboDojo adapter 运行 <code>align_blocks</code>，ARX 双臂，layout set/id 和 seed 均为 0。每进程先 reset，返回三张 640 × 480 RGB，再做一次预热工具调用。计时段交替请求左臂沿 x 轴移动 ±1 cm，每个 App 12 次，其余量保持当前值。任务中的实际底层控制步数由 controller 决定。</p>
+<div class="table-wrap"><table>
+<caption>固定每卡 1 App。吞吐用所有 App 第一条计时调用开始至最后一条结束的窗口，含最慢调用。1／4／8 卡共计 12／48／96 次。</caption>
+<thead><tr><th scope="col">L20 卡数</th><th scope="col">工具调用／秒</th><th scope="col">单调用 p50 / p95</th><th scope="col">Kit 启动 / 场景 open</th><th scope="col">峰值每 App RSS / 每卡 VRAM</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>1.14</td><td>0.59 / 0.80 s</td><td>75.34 / 78.55 s</td><td>15.47 / 7.52 GiB</td></tr>
+<tr><td>4</td><td>3.63</td><td>0.61 / 5.93 s</td><td>114.14–114.41 / 85.01–86.09 s</td><td>15.93 / 8.35 GiB</td></tr>
+<tr><td>8</td><td>7.41</td><td>0.64 / 4.73 s</td><td>135.92–138.64 / 92.59–99.03 s</td><td>15.90 / 8.24 GiB</td></tr>
+</tbody>
+</table></div>
+<p class="note">显存为 nvidia-smi 采样峰值，RSS 为各 App 的进程峰值中的最大值。单卡仅 12 次计时调用，p95 只是粗略估计，最大值为 3.81 s。已观测到 7、11 和 29 个原生控制步，慢调用集中在 29 步；这是动作序列的尾延迟，不能单独归因于 GPU。4 卡与 8 卡分别达到单卡的约 3.19 倍和 6.52 倍。8 卡首次启动与 open 较长，热态动作 p50 则相近。每次只测了一组，不能从 p95 差异判断 8 卡的尾延迟优于 4 卡。</p>
+<p>首次安装涉及 Isaac Sim 5.1、Isaac Lab 2.3.2 的 Kit experience、cuRobo、Vulkan/OptiX 图形库和任务资产。镜像自带的 URDF importer 2.4.30 无法满足精确依赖。实验从官方 Kit registry 取得 Linux x86-64 的 2.4.31 和 <code>omni.kit.pip_archive</code>，显式挂载对应 GPU 的 DRM 设备和 Vulkan ICD。Hugging Face 快照用硬链接保留材质后缀，并用 RoboDojo 自带脚本生成 cuRobo 配置。</p>
+<p class="note">既有 Docker 镜像标称 26.4 GB。下载的 Hugging Face 资产缓存实占约 27 GiB（存储去重），同节点的各 App 共享只读资产，每 App 有自己的 Kit 缓存。公开资产目录列出的逻辑大小为 41.3 GB。<a href="https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/main/Assets">资产目录</a> · <a href="https://github.com/isaac-sim/IsaacSim/issues/711">URDF importer 版本问题</a></p>
+</section>
+<section id="infer">
+<h2>推理微测 · 1 张 H20</h2>
+<p>加载 PEAR 指定的 Qwen3.8-27B BF16 权重。输入是实际 LIBERO 初始状态、PEAR 系统提示和两张真实相机图，共 1,044 个输入 token，每次采样 32 token。使用 Transformers 5.26.0、Torch 2.9.1 + CUDA 12.6、SDPA，本地参考 Gated DeltaNet kernel。启用每 token 流式回调和采样分数保存。</p>
+<div class="table-wrap"><table>
+<caption>同一请求形状，独立生成四次，无跨请求 prefix cache。</caption>
+<thead><tr><th scope="col">请求</th><th scope="col">首 token</th><th scope="col">首 token 后</th><th scope="col">总耗时</th><th scope="col">峰值已分配显存</th></tr></thead>
+<tbody><tr><td>首轮</td><td>13.47 s</td><td>2.82 token/s</td><td>24.46 s</td><td>51.59 GiB</td></tr>
+<tr><td>后 3 轮中位数</td><td>10.99 s</td><td>19.24 token/s</td><td>12.57 s</td><td>51.86 GiB</td></tr></tbody>
+</table></div>
+<p>从本地文件加载耗时 20.18 s（不含下载），权重加载后占用 50.96 GiB，生成阶段峰值 reserved 52.04 GiB。这些数据刻画短上下文参考路径的可行性。原版 PEAR TP4、LMCache、MTP 和定制 kernel 的吞吐需要单独验证，32 token 输出也只用来做微测。</p>
+</section>
+<section id="train">
+<h2>训练微测 · 8 张 H20</h2>
+<p>加载同一个 27B 模型，用原生 PyTorch FSDP2 分片。每 rank 1 条 1,076 token 序列（含 32 个采样 token），四条推理输出各重复两次。使用预存 top-32 logprobs 和 PEAR 无重要性采样的 score centering 损失形式，受控 0／1 奖励提供非零 advantage。BF16 参数、梯度 checkpointing、AdamW，完成一次更新。优化器状态在 GPU，未使用 PEAR 的流式卸载。</p>
+<div class="table-wrap"><table>
+<caption>每项取 8 rank 的最大值。显存 allocated 和 reserved 取 PyTorch 计数。</caption>
+<thead><tr><th scope="col">阶段</th><th scope="col">最慢 rank</th><th scope="col">峰值 allocated</th><th scope="col">峰值 reserved</th></tr></thead>
+<tbody><tr><td>加载与分片</td><td>14.42 s</td><td>11.30 GiB</td><td>12.21 GiB</td></tr>
+<tr><td>前向与 loss</td><td>13.24 s</td><td>16.26 GiB</td><td>18.34 GiB</td></tr>
+<tr><td>反向与梯度裁剪</td><td>5.43 s</td><td>22.88 GiB</td><td>36.83 GiB</td></tr>
+<tr><td>AdamW 第一步</td><td>0.58 s</td><td>26.37 GiB</td><td>36.91 GiB</td></tr></tbody>
+</table></div>
+<p>梯度范数为 68.27（裁剪前），1,184 个参数张量的优化器 step 均为 1。每 rank 的最高峰值 RSS 为 9.65 GiB，不能直接乘 8 当作系统实占。该指标验证 27B 全参数短序列更新的硬件可行性。真实环境奖励的长轨迹更新见补测。完整 PEAR actor、序列并行和在线权重同步仍待验证。</p>
+<p class="callout pending">H20 的 R560 驱动在 PEAR 锁定的 CUDA 13.0.96 runtime 探针中返回错误 35（driver version insufficient）。CUDA 12.6 实验路径已验证，原版 CUDA 13 recipe 仍需受支持的运行时。</p>
+</section>
+<section id="decision">
+<h2>选型建议</h2>
+<p class="callout"><strong>先用 LIBERO CPU 搭闭环。</strong> 它能用闲置 CPU 供给会话，32 个进程已经有一条可用的容量曲线。先看 VLM 是否在等观测。如果确实在等，优先拆分场景重建、历史回放、动作控制和出图，用状态常驻的 MuJoCo 做一次对照。</p>
+<p><strong>当任务需要双臂、复杂场景和多相机，测 L20 异构仿真。</strong> H20 固定跑模型，L20 按需增加 Isaac 卡。PEAR 的 RoboDojo 是一个 Kit App 持有一条 episode，多个 App 可由 MPS 共用一张卡。单 App 的显存采样峰值约 7.5–8.4 GiB。下一轮可先测 2 App／卡及其 RSS、p95，再决定是否增加密度。原生 Isaac Lab 还可以用单进程多个环境和 tiled camera 批量渲染，这属于另一种并行方式，需要单独测场景密度、VRAM 和 p95。MuJoCo CPU 同样可以放到独立节点，MuJoCo Warp 也能提供 GPU 批量物理和渲染。</p>
+<p>这两组是不同任务、动作、相机分辨率和场景状态生命周期。结果可用于规划各自的资源，不能当作引擎排名。要做引擎对照，需要匹配场景复杂度、控制步长、相机与渲染频率。要回答 GPU 加卡价值，需要固定 VLM、上下文和会话数，对照观测等待比例、完成轨迹／小时、GPU 小时与跨节点传输。</p>
+<p>本轮分段只量到首次更新。若继续做在线验证，单独计权重同步造成的停顿、恢复后的 token 吞吐，以及 trainer 等待有效 GRPO group 的时间。</p>
+</section>
+<section id="method">
+<h2>微测设置</h2>
+<ul>
+<li>PEAR 提交 <code>88675f7f3bea834d474fe33d41bb294b1798a1bc</code>。Qwen3.8-27B 权重 revision <code>1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0</code>，权重约 52 GiB。</li>
+<li>两台节点各 64 物理核／128 逻辑 CPU。8 张 H20，每张约 95.6 GiB，主机 RAM 约 2 TiB，起测时可用磁盘 354 GiB。8 张 L20，每张约 45 GiB，主机 RAM 约 1 TiB，起测时可用磁盘 2.1 TiB。</li>
+<li>LIBERO 安装目标 <code>scripts/install.sh libero</code>，Python 3.10.22、MuJoCo 3.2.3、robosuite 1.4.0、CPU Torch、Mesa llvmpipe（每 worker 4 个渲染线程）。固定 <code>arm.x=2.0</code>，其余动作字段为 0，历史为重复稳定动作。</li>
+<li>RoboDojo 资产 revision <code>7289160159f99f9a65d3dc56921b053e14676326</code>。单 GPU 对应一个独立容器、一个 Kit App，容器上限 12 逻辑 CPU 和 64 GiB RAM，OMP 线程配置 4。并发实验在所有 App 完成 reset 和预热后放行。</li>
+<li>推理与训练按阶段独立执行。训练的初次前向、反向与 optimizer 分段最慢 rank 时间相加约 19.25 s。未写完整训练 checkpoint、未做大规模 eval。微测样本有限，时间和峰值不能外推到长上下文或持续训练。</li>
+</ul>
+<p class="note">资料：<a href="https://mit-han-lab.github.io/pear-blog/">PEAR 论文与附录</a> · <a href="https://huggingface.co/Qwen/Qwen3.8-27B">Qwen 27B</a> · <a href="https://docs.nvidia.com/isaaclab/concepts/sensors/camera">Isaac Lab 相机并行</a> · <a href="https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html">CUDA 兼容性</a></p>
+</section>
+</details>
+</section>
+</main>
+</body>
+</html>
