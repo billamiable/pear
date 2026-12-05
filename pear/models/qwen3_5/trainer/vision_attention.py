@@ -29,6 +29,11 @@ class BatchedVisionAttention:
         cos, sin = position_embeddings
         query, key = apply_rotary_pos_emb_vision(query, key, cos, sin)
 
+        return attention.proj(cls.attend_images(attention, query, key, value, cu_seqlens).reshape(length, -1))
+
+    @classmethod
+    def attend_images(cls, attention, query, key, value, cu_seqlens) -> torch.Tensor:
+        """Attend over each run of equal-size images between the boundaries: [patches, heads, d] in and out."""
         outputs, start = [], 0
 
         for size, count in cls.image_runs(cu_seqlens):
@@ -36,7 +41,7 @@ class BatchedVisionAttention:
             outputs.append(cls.attend(attention, query[start:end], key[start:end], value[start:end], size, count))
             start = end
 
-        return attention.proj(torch.cat(outputs).reshape(length, -1))
+        return torch.cat(outputs)
 
     @classmethod
     def image_runs(cls, cu_seqlens) -> list[tuple[int, int]]:
@@ -45,10 +50,11 @@ class BatchedVisionAttention:
 
     @staticmethod
     def attend(attention, query, key, value, size: int, count: int):
-        """SDPA over a run of count images of size patches: [size * count, heads, d] in and out."""
-        q, k, v = (t.reshape(count, size, attention.num_heads, -1).transpose(1, 2) for t in (query, key, value))
+        """SDPA over a run of count images of size patches: [size * count, heads, d] in and out (a GPU backend's
+        subclass replaces it)."""
+        q, k, v = (t.unflatten(0, (count, size)).transpose(1, 2) for t in (query, key, value))
         out = F.scaled_dot_product_attention(q, k, v, scale=attention.scaling)
-        return out.transpose(1, 2).reshape(size * count, attention.num_heads, -1)
+        return out.transpose(1, 2).flatten(0, 1)
 
     @staticmethod
     def runs(sizes: list[int]) -> list[tuple[int, int]]:

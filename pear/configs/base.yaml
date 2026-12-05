@@ -4,6 +4,7 @@
 defaults:
   - ppo_trainer
   - _self_
+  - trainer_backend: veomni  # the actor's engine: verl's VeOmni engine as PEAR registers it
 
 run_dir: ???  # the run's directory, resolved: a recipe's RUN
 # The run's rollout sizes. An entry point sets verl's keys from them before the launch (pear/trainer/config.py): a
@@ -49,14 +50,7 @@ data:
 
 actor_rollout_ref:
   actor:
-    strategy: fsdp2
     use_kl_loss: false  # no reference policy
-    fsdp_config:
-      _target_: pear.trainer.config.PearFSDPEngineConfig  # verl's FSDP engine config with the two keys below
-      # A model family's training kernels, by class path (pear/models/kernels.py); null: verl's engine as it is
-      kernels: null
-      # Whether the kernels install the backend of the machine's GPU generation beside what they install on any GPU
-      use_gpu_backend: false
   rollout:
     _target_: pear.rollout.config.PearRolloutConfig  # verl's rollout config with the two keys below
     name: vllm  # PEAR's vLLM replica, which pear.rollout.server registers under verl's name

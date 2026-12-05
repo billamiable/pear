@@ -8,18 +8,32 @@ Loading a checkpoint restored the scheduler's base_lrs and the param groups' lr,
 at the checkpoint's learning rate instead of the configured one. FSDPEngine.load_checkpoint now sets them
 to the configured values at the restored schedule position.
 ---
- tests/workers/test_fsdp_resume_lr_on_cpu.py  | 95 ++++++++++++++++++++
- verl/utils/torch_functional.py               | 10 +++
- verl/workers/engine/fsdp/transformer_impl.py |  4 +
- 3 files changed, 109 insertions(+)
+ tests/workers/test_fsdp_resume_lr_on_cpu.py  | 109 +++++++++++++++++++
+ verl/utils/torch_functional.py               |  10 ++
+ verl/workers/engine/fsdp/transformer_impl.py |   4 +
+ 3 files changed, 123 insertions(+)
  create mode 100644 tests/workers/test_fsdp_resume_lr_on_cpu.py
 
 diff --git a/tests/workers/test_fsdp_resume_lr_on_cpu.py b/tests/workers/test_fsdp_resume_lr_on_cpu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e3a46427aac51035ec02d0eb18f21a0cdf66ac1f
+index 0000000000000000000000000000000000000000..b70ac52c185843ec29add7f279adfc2d25247066
 --- /dev/null
 +++ b/tests/workers/test_fsdp_resume_lr_on_cpu.py
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,109 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
 +from types import SimpleNamespace
 +
 +import pytest
@@ -116,10 +130,10 @@ index 0000000000000000000000000000000000000000..e3a46427aac51035ec02d0eb18f21a0c
 +
 +    _assert_follows(engine, (CONFIGURED_LR,), restored_steps if restores_scheduler else 0)
 diff --git a/verl/utils/torch_functional.py b/verl/utils/torch_functional.py
-index 490ffc1baf246a452faad82ac3f00f448303ba81..9514dc95d1fc1ddd1cb999434d68d0395619451b 100644
+index c37b1c9a44e8b7b2ab0d4844406a946fc8d4f23e..dd11e509e9441ff0e3982c254b8a0cf9d562fca5 100644
 --- a/verl/utils/torch_functional.py
 +++ b/verl/utils/torch_functional.py
-@@ -908,6 +908,16 @@ def get_wsd_schedule_with_warmup(
+@@ -937,6 +937,16 @@ def get_wsd_schedule_with_warmup(
      return LambdaLR(optimizer, lr_lambda, last_epoch)
  
  
@@ -137,10 +151,10 @@ index 490ffc1baf246a452faad82ac3f00f448303ba81..9514dc95d1fc1ddd1cb999434d68d039
  def check_device_is_available():
      """
 diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
-index c5cbc35dbeeee6127c75374d70e24daaa1efd86f..e9dba7a477c58894d46d6a96ca5747f75477de27 100644
+index 6828cf284081948da729760d500d87905b490672..57e1f4e289ffdc5d825723239e5d6b604d1a0574 100644
 --- a/verl/workers/engine/fsdp/transformer_impl.py
 +++ b/verl/workers/engine/fsdp/transformer_impl.py
-@@ -904,9 +904,13 @@ class FSDPEngine(BaseEngine):
+@@ -859,9 +859,13 @@ class FSDPEngine(BaseEngine):
          if self._is_offload_param:
              load_fsdp_model_to_gpu(self.module)
  

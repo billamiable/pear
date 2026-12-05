@@ -1,8 +1,8 @@
 name: Server tests
 
-# The model server (pear/deploy/server): its test in the environment of its install target, whose vLLM is the server's
-# own and not the training environment's. It runs when the server, what it imports of the rest of PEAR or its install
-# target changes, and on main.
+# The model server (pear/deploy/server): its tests, with the model families' deploy kernels', in the environment of its
+# install target, whose vLLM is the server's own and not the training environment's. It runs when the server, what it
+# imports of the rest of PEAR or its install target changes, and on main.
 on:
   push:
     branches: [main]
@@ -14,6 +14,7 @@ on:
       - "pear/models/**"
       - "pear/utils/**"
       - "tests/deploy/test_deploy_server_on_cpu.py"
+      - "tests/models/test_qwen3_5_deploy_kernels_on_cpu.py"
       - "tests/*.py"
       - "scripts/install.sh"
       - "scripts/install/common.sh"
@@ -37,7 +38,7 @@ defaults:
 
 jobs:
   tests:
-    name: The server's test, with stand-in kernels
+    name: The server's tests, with stand-in kernels
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -55,5 +56,7 @@ jobs:
         env:
           WORK_DIR: ${{ runner.temp }}/pear
         run: bash scripts/install.sh server
-      # the server's test: the file the training environment's runners leave out
-      - run: $RUNNER_TEMP/pear/envs/server/bin/python -m pytest tests/deploy/test_deploy_server_on_cpu.py
+      # the files the training environment's runners leave out: the server's test and the deploy kernels'
+      - run: >-
+          $RUNNER_TEMP/pear/envs/server/bin/python -m pytest tests/deploy/test_deploy_server_on_cpu.py
+          tests/models/test_qwen3_5_deploy_kernels_on_cpu.py

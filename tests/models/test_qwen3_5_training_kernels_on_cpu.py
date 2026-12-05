@@ -7,38 +7,37 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-PRECISE = {"fp32_residual": True, "fp32_modules": ["model.visual"], "fp32_modules_tf32": True}
+# the fp32 parts the family's config gives the engine (pear/models/qwen3_5/config.yaml)
+FP32_PRECISION = {"fp32_residual": True, "fp32_modules": ("model.visual",), "fp32_modules_tf32": True}
 
 
 @pytest.mark.parametrize(
-    "strategy, mixed_precision",
+    "precision",
     [
-        ("fsdp", PRECISE),
-        ("fsdp2", {**PRECISE, "fp32_residual": False}),
-        ("fsdp2", {**PRECISE, "fp32_modules": []}),
-        ("fsdp2", {**PRECISE, "fp32_modules_tf32": False}),
+        {**FP32_PRECISION, "fp32_residual": False},
+        {**FP32_PRECISION, "fp32_modules": ()},
+        {**FP32_PRECISION, "fp32_modules_tf32": False},
     ],
 )
-def test_qwen3_5_kernels_require_the_precise_fsdp2_actor(strategy, mixed_precision):
+def test_qwen3_5_kernels_require_the_precise_actor(precision):
     from pear.models.qwen3_5.trainer.training_kernels import Qwen3_5TrainingKernels
 
-    with pytest.raises(ValueError, match="the GPU backend of Qwen3_5TrainingKernels requires FSDP2"):
-        Qwen3_5TrainingKernels.check_config(SimpleNamespace(strategy=strategy, mixed_precision=mixed_precision))
-    Qwen3_5TrainingKernels.check_config(SimpleNamespace(strategy="fsdp2", mixed_precision=PRECISE))
+    with pytest.raises(ValueError, match="the GPU backend of Qwen3_5TrainingKernels requires an fp32 residual stream"):
+        Qwen3_5TrainingKernels.check_config(SimpleNamespace(**precision))
+    Qwen3_5TrainingKernels.check_config(SimpleNamespace(**FP32_PRECISION))
 
 
 def test_qwen3_5_kernels_take_the_dense_model_on_the_packed_fused_torch_forward():
     from pear.models.qwen3_5.trainer.training_kernels import Qwen3_5TrainingKernels
 
-    dense = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5"))
     mixture_of_experts = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5_moe"))
 
-    Qwen3_5TrainingKernels.check_model(dense, True, True, "torch")
     with pytest.raises(NotImplementedError, match="dense Qwen3.5, not qwen3_5_moe"):
-        Qwen3_5TrainingKernels.check_model(mixture_of_experts, True, True, "torch")
+        Qwen3_5TrainingKernels.install(mixture_of_experts, True, True, "torch")
+    Qwen3_5TrainingKernels.check_model(True, True, "torch")
     for options in ((False, True, "torch"), (True, False, "torch"), (True, True, "triton"), (True, True, None)):
         with pytest.raises(ValueError, match="use_remove_padding and the torch backend"):
-            Qwen3_5TrainingKernels.check_model(dense, *options)
+            Qwen3_5TrainingKernels.check_model(*options)
 
 
 def test_the_kernels_select_the_gpu_backend_of_the_gpu_s_compute_capability():

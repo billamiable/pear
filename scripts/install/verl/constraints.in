@@ -1,5 +1,5 @@
 # The versions of the training environment's packages, which scripts/install/verl/install.sh installs. Absent:
-# what it takes from a commit or a wheel of its own (verl, TransferQueue, flash-attention, LMCache), and the versions of
+# what it takes from a commit or a wheel of its own (verl, VeOmni, flash-attention, LMCache), and the versions of
 # overrides.txt.
 # scripts/install/compile_constraints.sh writes constraints.txt from it: the same versions with their files' hashes.
 absl-py==2.5.0
@@ -33,14 +33,14 @@ click==8.5.0
 cloudpickle==3.1.2
 codetiming==1.4.0
 colorful==0.5.8
-compressed-tensors==0.17.0
+compressed-tensors==0.20.1
 cryptography==50.0.2
 cuda-bindings==13.4.3
 cuda-core==1.2.1
 cuda-pathfinder==1.8.3
 cuda-python==13.4.1
 cuda-tile==1.6.0
-cuda-toolkit==13.0.3.0
+cuda-toolkit==13.2.1
 cufile-python==0.2.0
 cupy-cuda13x==14.2.0
 cwevals==0.0.1b1
@@ -63,11 +63,11 @@ filelock==4.2.10
 fla-core==0.5.2
 flash-attn-4==4.0.0b31
 flash-linear-attention==0.5.2
-flashinfer-cubin==0.7.3
-flashinfer-jit-cache==0.7.3+cu130 ; platform_machine == 'aarch64'
-flashinfer-jit-cache-sm100a==0.7.3+cu130 ; platform_machine == 'aarch64'
-flashinfer-jit-cache-sm103a==0.7.3+cu130 ; platform_machine == 'aarch64'
-flashinfer-python==0.7.3
+flashinfer-cubin==0.7.6
+flashinfer-jit-cache==0.7.6+cu130 ; platform_machine == 'aarch64'
+flashinfer-jit-cache-sm100a==0.7.6+cu130 ; platform_machine == 'aarch64'
+flashinfer-jit-cache-sm103a==0.7.6+cu130 ; platform_machine == 'aarch64'
+flashinfer-python==0.7.6
 frozenlist==1.8.0
 fsspec==2026.6.0
 google-api-core==2.34.0
@@ -90,7 +90,7 @@ httptools==0.8.0
 httpx2==2.13.1
 httpx==0.28.1
 huggingface-hub==2.4.0
-humming-kernels==0.1.19
+humming-kernels==0.1.20
 hydra-core==1.3.7
 identify==2.6.20
 idna==3.20
@@ -98,7 +98,6 @@ ijson==3.5.1
 importlib-metadata==8.7.1
 iniconfig==2.3.1
 instanttensor==0.2.3
-interegular==0.3.3
 jinja2==3.1.6
 jiter==0.17.0
 jmespath==1.1.0
@@ -106,10 +105,9 @@ jsonschema-specifications==2025.9.1
 jsonschema==4.26.0
 lark==1.2.2
 latex2sympy2-extended==1.11.0
-liger-kernel==0.8.2
+liger-kernel==0.8.4
 llguidance==1.7.6
 llvmlite==0.47.0
-lm-format-enforcer==0.11.3
 loguru==0.7.3
 markdown-it-py==4.2.0
 markdown==3.11
@@ -133,21 +131,21 @@ ninja==1.13.2
 nodeenv==1.11.0
 numba==0.65.0
 numpy==2.2.6
-nvidia-cublas==13.1.1.3
-nvidia-cuda-cccl==13.0.85
-nvidia-cuda-crt==13.0.88
-nvidia-cuda-cupti==13.0.85
-nvidia-cuda-nvcc==13.0.88
-nvidia-cuda-nvrtc==13.0.88
-nvidia-cuda-profiler-api==13.0.85
-nvidia-cuda-runtime==13.0.96
+nvidia-cublas==13.4.0.1
+nvidia-cuda-cccl==13.2.75
+nvidia-cuda-crt==13.2.78
+nvidia-cuda-cupti==13.2.75
+nvidia-cuda-nvcc==13.2.78
+nvidia-cuda-nvrtc==13.2.78
+nvidia-cuda-profiler-api==13.2.86
+nvidia-cuda-runtime==13.2.75
 nvidia-cudnn-cu13==9.24.0.43
-nvidia-cudnn-frontend==1.32.3
-nvidia-cufft==12.0.0.61
-nvidia-cufile==1.15.1.6
-nvidia-curand==10.4.0.35
-nvidia-cusolver==12.0.4.66
-nvidia-cusparse==12.6.3.3
+nvidia-cudnn-frontend==1.33.0
+nvidia-cufft==12.2.0.46
+nvidia-cufile==1.17.1.22
+nvidia-curand==10.4.2.55
+nvidia-cusolver==12.2.0.1
+nvidia-cusparse==12.7.10.1
 nvidia-cusparselt-cu13==0.8.1
 nvidia-cutlass-dsl-libs-base==4.8.0
 nvidia-cutlass-dsl-libs-core==4.8.0
@@ -158,8 +156,8 @@ nvidia-ml-py==13.615.71
 nvidia-nccl-cu13==2.30.7
 nvidia-nvjitlink==13.4.92
 nvidia-nvshmem-cu13==3.4.5
-nvidia-nvtx==13.0.85
-nvidia-nvvm==13.0.88
+nvidia-nvtx==13.2.75
+nvidia-nvvm==13.2.78
 nvtx==0.2.15
 omegaconf==2.3.1
 openai==3.26.1
@@ -189,6 +187,7 @@ pillow==13.0.0
 pip==26.2.1
 platformdirs==4.12.4
 pluggy==1.6.0
+portalocker==4.4.2
 pre-commit==4.6.2
 prometheus-client==0.24.1
 prometheus-fastapi-instrumentator==8.1.0
@@ -212,7 +211,7 @@ pydantic==2.14.0
 pygments==2.21.0
 pyjwt==2.15.1
 pylatexenc==2.11
-pynvvideocodec==2.0.4
+pynvvideocodec==2.2.4
 pytest-asyncio==1.4.0
 pytest==9.1.1
 python-dateutil==2.9.0.post0
@@ -260,11 +259,12 @@ tokenspeed-mla==2.0.3
 tokenspeed-triton==3.9.10.post20261028
 torch-c-dlpack-ext==0.1.5
 torch==2.14.0
-torchaudio==2.11.0
+torchaudio==2.11.1
 torchcodec==0.17.0
 torchdata==0.11.0
-torchvision==0.29.0
+torchvision==0.29.2
 tqdm==4.70.1
+transferqueue==0.1.12
 transformers==5.22.2
 triton==3.8.0
 truststore==0.10.4
@@ -276,14 +276,14 @@ uvicorn==0.54.0
 uvloop==0.23.0
 vcs-versioning==2.6.0
 virtualenv==21.14.5
-vllm==0.34.0
+vllm==0.35.0rc1.dev186+g3c5c1dcc9
 wandb==0.31.0
 watchfiles==1.3.0
 websockets==17.2
 werkzeug==3.1.9
 wheel==0.48.0
 wrapt==2.5.0
-xgrammar==0.2.8
+xgrammar==0.2.9
 xxhash==4.0.1
 yarl==1.25.1
 z3-solver==4.15.4.0

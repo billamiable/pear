@@ -13,13 +13,13 @@ engines initialize. Nothing changes by default.
  2 files changed, 29 insertions(+), 11 deletions(-)
 
 diff --git a/tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py b/tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py
-index 761600d10c46dd6854be32224ae98246a95ada24..050f79588618cd5157b1e3335f6481e12bd01b3a 100644
+index f2fac4f9f52a72bab968cdbed250d1991b385fca..8085575942454be696d51b0ad0778631b2dc711e 100644
 --- a/tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py
 +++ b/tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py
-@@ -591,3 +591,14 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine,
-     assert created_configs[0][0].actor_rollout_ref.rollout.gpu_memory_utilization == expected
-     assert trainer.config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
-     assert OmegaConf.to_container(trainer.config, resolve=False) == original
+@@ -677,3 +677,14 @@ def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monk
+         ("restore", 1),
+         ("clear", 1),
+     ]
 +
 +
 +def test_setup_takes_the_standalone_server_manager_from_its_hook(monkeypatch):
@@ -32,10 +32,10 @@ index 761600d10c46dd6854be32224ae98246a95ada24..050f79588618cd5157b1e3335f6481e1
 +    assert trainer.standalone_server_manager is standalone_server_manager
 +    assert created_configs == []
 diff --git a/verl/trainer/ppo/v1/trainer_separate_async.py b/verl/trainer/ppo/v1/trainer_separate_async.py
-index b9a3cb4f32727d8eff0e8eb6298aca032695a413..b68621d115c327926b3d35c96dc57f2f527f9057 100644
+index 9d62b89033be0f536cf26b5e1bcf410116aa8076..b4473bd20ce628a20aa5fccff001f7d0ffbfbf4c 100644
 --- a/verl/trainer/ppo/v1/trainer_separate_async.py
 +++ b/verl/trainer/ppo/v1/trainer_separate_async.py
-@@ -151,17 +151,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+@@ -157,17 +157,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
  
          # initialize standalone rollout
          # TODO: make initialization parallel with super().init()
@@ -54,7 +54,7 @@ index b9a3cb4f32727d8eff0e8eb6298aca032695a413..b68621d115c327926b3d35c96dc57f2f
          rollout_config = self.config.actor_rollout_ref.rollout
          if rollout_config.prometheus.enable:
              server_addresses = (
-@@ -191,6 +181,23 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+@@ -199,6 +189,23 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                  f"rollout served by {len(self.standalone_server_manager.get_replicas())} standalone replicas only"
              )
  

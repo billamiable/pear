@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import stat
+import string
 import subprocess
 import tarfile
 from pathlib import Path
@@ -201,6 +202,9 @@ class Installer:
             if "=" in line and not line.startswith("#")
         )
         self.flash_attn_commit = versions["FLASH_ATTN_COMMIT"]
+        self.veomni_commit = versions["VEOMNI_COMMIT"]
+        self.vllm_wheels_index_url = string.Template(versions["VLLM_WHEELS_INDEX_URL"]).substitute(versions)
+        self.verl_cuda_tag = versions["VERL_CUDA_TAG"]
         self.uv_release_url = (
             f"{versions['UV_RELEASES_URL']}/{versions['UV_VERSION']}/uv-x86_64-unknown-linux-gnu.tar.gz"
         )
@@ -352,10 +356,13 @@ def test_without_a_gpu_the_training_environment_is_its_packages_and_its_test(ins
     assert process.returncode == 0, process.stderr
     assert installer.calls("uv venv") == ["uv venv --clear --python 3.12.15 WORK/envs/verl"]
     assert installer.calls("uv pip") == [
-        f"uv pip install --python {python} --torch-backend=cu130 -r TREE/pyproject.toml --extra verl"
-        " -r TREE/3rdparty/verl/src/requirements.txt",
+        f"uv pip install --python {python} --torch-backend={installer.verl_cuda_tag} --index {installer.vllm_wheels_index_url}"
+        " -r TREE/pyproject.toml --extra verl -r TREE/3rdparty/verl/src/requirements.txt",
         f"uv pip install --python {python} --no-deps -e TREE/3rdparty/verl/src -e TREE",
+        f"uv pip install --python {python} --no-deps WORK/src/VeOmni",
     ]
+    # VeOmni at its pinned commit
+    assert f"git -C WORK/src/VeOmni checkout -q {installer.veomni_commit}" in installer.calls("git")
     # the environment's test runs under the variables of scripts/gpu_process_variables.sh
     assert installer.calls("python -m") == [
         "python -m pytest TREE/tests/test_training_environment_on_cpu.py"

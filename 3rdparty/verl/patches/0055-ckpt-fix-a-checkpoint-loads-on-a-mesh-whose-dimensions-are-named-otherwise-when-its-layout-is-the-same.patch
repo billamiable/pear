@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [ckpt] fix: a checkpoint loads on a mesh whose dimensions are
+ named otherwise, when its layout is the same
+
+FSDPCheckpointManager saves each rank's DTensors with their mesh, whose dimensions verl's FSDP engine names ("ddp",
+"fsdp") and the VeOmni engine ("dp_replicate", "dp_shard_sp"). DTensor ops refuse meshes that differ in their names
+alone, so a checkpoint of one engine did not load into the other: load_state_dict's copy raised "Cannot run
+aten.copy_.default on inputs with different meshes". load_checkpoint now rebuilds a saved DTensor of the model or of a
+plain optimizer's state on the mesh of its live parameter when the two have the same ranks at the same coordinates,
+the same placements and the same shape; a checkpoint of another layout is refused as before.
+---
+ .../test_fsdp_lora_only_checkpoint_on_cpu.py  |   3 +
+ .../utils/ckpt/test_fsdp_mesh_names_on_cpu.py | 106 ++++++++++++++++++
+ .../checkpoint/fsdp_checkpoint_manager.py     |  46 ++++++++
+ 3 files changed, 155 insertions(+)
+ create mode 100644 tests/utils/ckpt/test_fsdp_mesh_names_on_cpu.py
+
+diff --git a/tests/checkpoint_engine/test_fsdp_lora_only_checkpoint_on_cpu.py b/tests/checkpoint_engine/test_fsdp_lora_only_checkpoint_on_cpu.py
+index 3c21602a811850f14a8b8041f374ad4016f73d95..22446ce9799f93dba88a3173941bbe2864197946 100644
+--- a/tests/checkpoint_engine/test_fsdp_lora_only_checkpoint_on_cpu.py
++++ b/tests/checkpoint_engine/test_fsdp_lora_only_checkpoint_on_cpu.py
+@@ -248,6 +248,9 @@ class _FakeFSDPModel:
+         module = self._fsdp_wrapped_module
+         return iter((module.base_weight, module.lora_A_weight, module.lora_B_weight))
+ 
++    def named_parameters(self, remove_duplicate=True):
++        return iter(self.state_dict().items())
++
+     def state_dict(self):
+         return self._fsdp_wrapped_module.state_dict()
+ 
+diff --git a/tests/utils/ckpt/test_fsdp_mesh_names_on_cpu.py b/tests/utils/ckpt/test_fsdp_mesh_names_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cbb53d530e54144948140aba464ff1c99c84c48
+--- /dev/null
++++ b/tests/utils/ckpt/test_fsdp_mesh_names_on_cpu.py
+@@ -0,0 +1,106 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import os
++
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++from torch.distributed.device_mesh import DeviceMesh
++from torch.distributed.fsdp import fully_shard
++from transformers import LlamaConfig, LlamaForCausalLM
++
++from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
++
++WORLD_SIZE = 4
++HSDP_RANKS = [[0, 1], [2, 3]]  # two replicas of two shards
++# the names of the HSDP mesh's dimensions in verl's FSDP engine and in VeOmni
++FSDP_ENGINE_HSDP_NAMES = ("ddp", "fsdp")
++VEOMNI_HSDP_NAMES = ("dp_replicate", "dp_shard_sp")
++
++
++def _build(seed, ranks, mesh_dim_names):
++    torch.manual_seed(seed)
++    config = LlamaConfig(
++        vocab_size=64,
++        hidden_size=16,
++        intermediate_size=32,
++        num_hidden_layers=2,
++        num_attention_heads=2,
++        num_key_value_heads=2,
++    )
++    model = LlamaForCausalLM(config)
++    mesh = DeviceMesh("cpu", torch.tensor(ranks), mesh_dim_names=mesh_dim_names)
++    for layer in model.model.layers:
++        fully_shard(layer, mesh=mesh)
++    fully_shard(model, mesh=mesh)
++    return model, torch.optim.AdamW(model.parameters(), lr=1e-2)
++
++
++def _step(model, optimizer):
++    ids = torch.arange(8).view(1, 8)
++    model(input_ids=ids, labels=ids).loss.backward()
++    optimizer.step()
++    optimizer.zero_grad()
++
++
++def _worker(rank, rendezvous_file, ckpt_dir, results_dir, saved_mesh, live_mesh):
++    dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=WORLD_SIZE)
++    try:
++        # the saving run: one step, so the optimizer holds state, then its checkpoint
++        model, optimizer = _build(0, *saved_mesh)
++        _step(model, optimizer)
++        FSDPCheckpointManager(model, optimizer).save_checkpoint(ckpt_dir, global_step=1)
++
++        resumed_model, resumed_optimizer = _build(1, *live_mesh)  # other weights until loaded
++        try:
++            FSDPCheckpointManager(resumed_model, resumed_optimizer).load_checkpoint(ckpt_dir)
++        except RuntimeError as error:
++            result = str(error)
++        else:
++            # one more step of both runs: the resumed one continues as the saving one does
++            _step(model, optimizer)
++            _step(resumed_model, resumed_optimizer)
++            pairs = zip(model.parameters(), resumed_model.parameters(), strict=True)
++            result = str(all(torch.equal(a.to_local(), b.to_local()) for a, b in pairs))
++        with open(os.path.join(results_dir, f"{rank}.txt"), "w") as handle:
++            handle.write(result)
++    finally:
++        dist.destroy_process_group()
++
++
++def _resume(tmp_path, saved_mesh, live_mesh):
++    """The result of each rank of a run that resumes on live_mesh from a checkpoint saved on saved_mesh."""
++    results_dir = tmp_path / "results"
++    results_dir.mkdir()
++    mp.spawn(
++        _worker,
++        args=(str(tmp_path / "rdzv"), str(tmp_path / "ckpt"), str(results_dir), saved_mesh, live_mesh),
++        nprocs=WORLD_SIZE,
++        join=True,
++    )
++    return [(results_dir / f"{rank}.txt").read_text() for rank in range(WORLD_SIZE)]
++
++
++def test_a_checkpoint_of_the_fsdp_engine_resumes_on_veomnis_mesh_of_its_layout(tmp_path):
++    results = _resume(tmp_path, (HSDP_RANKS, FSDP_ENGINE_HSDP_NAMES), (HSDP_RANKS, VEOMNI_HSDP_NAMES))
++
++    assert results == ["True"] * WORLD_SIZE
++
++
++def test_a_checkpoint_whose_shards_other_ranks_hold_on_the_live_mesh_is_refused(tmp_path):
++    # rank 0's file holds the first shard, which rank 1 holds on the live mesh
++    results = _resume(tmp_path, ([0, 1, 2, 3], ("fsdp",)), ([1, 0, 3, 2], ("dp_shard_sp",)))
++
++    assert all("different meshes" in result for result in results)
+diff --git a/verl/utils/checkpoint/fsdp_checkpoint_manager.py b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+index dd2f362173dbe36dea433138f327d67538cac1e5..89df61a4fbdfa6275e08d60efd26550a7ad64e14 100644
+--- a/verl/utils/checkpoint/fsdp_checkpoint_manager.py
++++ b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+@@ -320,6 +320,15 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+                 remote_model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{shard_rank}.pt")
+                 local_model_path = copy_to_local(remote_model_path)
+                 model_state_dict = torch.load(local_model_path, weights_only=False)
++
++                # another engine's checkpoint has its DTensors on a mesh whose dimensions it names otherwise (the FSDP
++                # engine ("ddp", "fsdp"), VeOmni ("dp_replicate", "dp_shard_sp")), which a DTensor copy refuses
++                param_by_name = dict(self.model.named_parameters(remove_duplicate=False))
++                model_state_dict = {
++                    name: self._rebuild_on_param_mesh(value, param_by_name.get(name))
++                    for name, value in model_state_dict.items()
++                }
++
+                 if self.is_lora_only_state_dict(model_state_dict):
+                     result = self.model.load_state_dict(model_state_dict, strict=False)
+                     if result is not None and result.unexpected_keys:
+@@ -341,6 +350,16 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+                 local_optim_path = copy_to_local(remote_optim_path)
+                 optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
+                 optimizer_state_dict = self._backfill_optimizer_state(optimizer_state_dict)
++
++                # a plain optimizer's state is by the indices of its parameters; a flattened one (VeOmni's
++                # MultiOptimizer) is by name, and only VeOmni, on its own mesh, writes it
++                if "state" in optimizer_state_dict:
++                    params = [param for group in self.optimizer.param_groups for param in group["params"]]
++                    optimizer_state_dict["state"] = {
++                        index: {key: self._rebuild_on_param_mesh(value, params[index]) for key, value in state.items()}
++                        for index, state in optimizer_state_dict["state"].items()
++                    }
++
+                 self.optimizer.load_state_dict(optimizer_state_dict)
+                 log_with_rank(f"Loaded optimizer from {remote_optim_path}", rank=self.rank, logger=logger)
+ 
+@@ -548,3 +567,30 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+ 
+         if self.rank == 0:
+             self.register_checkpoint(local_path, max_ckpt_to_keep)
++
++    @staticmethod
++    def _rebuild_on_param_mesh(saved_value, param):
++        """The saved value rebuilt on the parameter's mesh when both are DTensors of one layout on meshes that differ in
++        their dimensions' names alone."""
++        if not (isinstance(saved_value, DTensor) and isinstance(param, DTensor)) or (
++            saved_value.device_mesh == param.device_mesh
++        ):
++            return saved_value
++
++        # the same ranks at the same coordinates, placements and shape: the file this rank loaded holds its own shard
++        is_same_layout = (
++            torch.equal(saved_value.device_mesh.mesh, param.device_mesh.mesh)
++            and saved_value.placements == param.placements
++            and saved_value.shape == param.shape
++        )
++        if not is_same_layout:
++            return saved_value  # the copy into the model refuses it, naming both meshes
++
++        return DTensor.from_local(
++            saved_value.to_local(),
++            param.device_mesh,
++            param.placements,
++            run_check=False,
++            shape=param.shape,
++            stride=param.stride(),
++        )

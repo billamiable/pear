@@ -575,11 +575,6 @@ class HopperGDNAttention(RolloutGDNAttention):
             )
         self.replay_group = None
 
-    def get_kv_cache_spec(self, vllm_config):
-        # one state slot per request, from which a verify step replays the committed tokens of the request's last block,
-        # in place of vLLM's slot per draft token (with a drafter; without one there are none)
-        return dataclasses.replace(super().get_kv_cache_spec(vllm_config), num_speculative_blocks=0)
-
     def forward_cuda(self, hidden_states):
         if not GDNProjection.eligible(self, hidden_states):
             return super().forward_cuda(hidden_states)

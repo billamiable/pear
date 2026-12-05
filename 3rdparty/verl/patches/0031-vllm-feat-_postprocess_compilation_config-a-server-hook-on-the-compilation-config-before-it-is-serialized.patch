@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [vllm] feat: _postprocess_compilation_config, a server hook
+ on the compilation config before it is serialized
+
+A no-op method beside the server's other hooks, called in launch_server once the compilation config holds
+rollout.cudagraph_capture_sizes: a subclass that extends the capture sizes does it there, since
+_preprocess_engine_kwargs runs before the server writes that key.
+---
+ verl/workers/rollout/vllm_rollout/vllm_async_server.py | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_async_server.py b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+index 359b1286e8389e2e454d234784614c944639a6a5..3727b88f2e6883cf7e40a44a07efa6f6114ea71f 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -380,6 +380,7 @@ class vLLMHttpServer:
+             compilation_config["cudagraph_mode"] = "PIECEWISE"
+         if self.config.cudagraph_capture_sizes:
+             compilation_config["cudagraph_capture_sizes"] = self.config.cudagraph_capture_sizes
++        self._postprocess_compilation_config(compilation_config)
+ 
+         compilation_config = json.dumps(compilation_config)
+         args = {
+@@ -1534,6 +1535,9 @@ class vLLMHttpServer:
+             # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
+             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
+ 
++    def _postprocess_compilation_config(self, compilation_config: dict) -> None:
++        """Mutate the compilation config in-place before it is serialized into the CLI args."""
++
+     def _get_override_generation_config(self) -> dict:
+         """Return the override_generation_config dict."""
+         # Override default generation config from hugging face model config,

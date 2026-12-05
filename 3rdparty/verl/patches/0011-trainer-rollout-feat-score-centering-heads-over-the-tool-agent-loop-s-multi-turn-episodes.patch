@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [trainer, rollout] feat: score centering heads over the tool
+ agent loop's multi-turn episodes
+
+Score centering records one sampler top-k head and one support receipt per response token, for the single-turn
+agent loop only. The tool agent loop keeps them over a multi-turn episode: ContinuousTokenBuilder.align_response_topk
+applies the edits of align_response_metadata to the heads and the receipts, so model-generated tokens carry their
+sampler's head and receipt, and the tokens the model did not sample (inserted boundary and context tokens) a uniform
+placeholder head with an unknown support, which the response mask removes from the loss. AgentLoopOutput takes the
+heads of a multi-turn episode.
+---
+ docs/algo/rollout_corr.md                     |  4 +-
+ ...t_agent_loop_extra_fields_schema_on_cpu.py | 22 +++--
+ .../agent_loop/test_tool_call_id_on_cpu.py    |  1 +
+ tests/utils/test_continuous_token_on_cpu.py   | 92 +++++++++++++++++++
+ verl/experimental/agent_loop/agent_loop.py    |  4 +-
+ .../agent_loop/tool_agent_loop.py             | 53 +++++++++++
+ verl/trainer/config/rollout/rollout.yaml      |  2 +-
+ verl/utils/tokenizer/continuous_token.py      | 64 +++++++++++++
+ 8 files changed, 231 insertions(+), 11 deletions(-)
+
+diff --git a/docs/algo/rollout_corr.md b/docs/algo/rollout_corr.md
+index 5c4b5ccc29e8eda0f654c82a6e8d830a15c62b80..5c32efaef74867a2496b90f5aeb6709d5b893cde 100644
+--- a/docs/algo/rollout_corr.md
++++ b/docs/algo/rollout_corr.md
+@@ -299,7 +299,7 @@ Subtract the expected score under the sampler from every token's score
+ - Requires `bypass_mode=True` and `loss_type="reinforce"` (raises `ValueError` otherwise)
+ - Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
+ - Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs, vLLM only)
+-- FSDP or Megatron actor; incompatible with `use_fused_kernels` and distillation; single-turn agent loop only
++- FSDP or Megatron actor; incompatible with `use_fused_kernels` and distillation; the single-turn and the tool agent loops
+ 
+ Score centering automatically tries to align with the actual sampling support. When the
+ rollout provider verifies that the recorded head covers it, the trainer is normalized over
+@@ -677,7 +677,7 @@ algorithm:
+   backends that cannot return log-probs for the recorded top-k labels
+ - Megatron static `pad_to_length` is supported; the sampler heads and router-replay tensors use
+   the same bucket padding as the student rows. Dynamic context parallelism remains unsupported
+-- FSDP or Megatron actor; single-turn agent loop only. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
++- FSDP or Megatron actor; the single-turn and the tool agent loops. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
+ - Head payload: `8k` bytes per padded prompt+response position on the driver (`k=128`: 1 KB
+   per position), plus one boolean completeness receipt per position
+ - The trainer evaluates the head log-probs in chunks of 4096 positions, with an fp32 workspace of roughly `4096 × vocab × 4` bytes
+diff --git a/tests/experimental/agent_loop/test_agent_loop_extra_fields_schema_on_cpu.py b/tests/experimental/agent_loop/test_agent_loop_extra_fields_schema_on_cpu.py
+index 70fc34452a2d1e67f5eb445db69016272be4fd2a..2b1f3a44c7c5a0149c6a7472a918a3c5a51088ec 100644
+--- a/tests/experimental/agent_loop/test_agent_loop_extra_fields_schema_on_cpu.py
++++ b/tests/experimental/agent_loop/test_agent_loop_extra_fields_schema_on_cpu.py
+@@ -250,18 +250,28 @@ def test_agent_loop_output_rejects_incomplete_provider_evidence_records():
+         output.as_dict()
+ 
+ 
+-def test_agent_loop_output_as_dict_rejects_multi_turn_rollout_topk():
++def test_agent_loop_output_as_dict_lays_out_multi_turn_rollout_topk():
++    # a tool turn between two assistant turns: its tokens carry the uniform placeholder head with an unknown support
++    placeholder_ids, placeholder_log_probs = [0, 1], [-float(np.log(2))] * 2
+     output = AgentLoopOutput(
+         prompt_ids=[1],
+-        response_ids=[2, 3],
+-        response_mask=[1, 1],
++        response_ids=[2, 3, 4, 5],
++        response_mask=[1, 0, 0, 1],
+         num_turns=4,
+         metrics=AgentLoopMetrics(),
+-        extra_fields={"response_topk_ids": [[2, 9], [3, 8]], "response_topk_log_probs": [[-0.1, -2.0], [-0.2, -1.5]]},
++        extra_fields={
++            "response_topk_ids": [[2, 9], placeholder_ids, placeholder_ids, [5, 8]],
++            "response_topk_log_probs": [[-0.1, -2.0], placeholder_log_probs, placeholder_log_probs, [-0.2, -1.5]],
++            "response_support_complete": np.zeros(4, dtype=np.bool_),
++        },
+     )
+ 
+-    with pytest.raises(ValueError, match="single-turn"):
+-        output.as_dict()
++    fields = output.as_dict()
++
++    # row P-1+r holds response token r's head, the last row the dummy head
++    assert fields["rollout_topk_ids"].tolist() == [[2, 9], [0, 1], [0, 1], [5, 8], [0, 1]]
++    assert fields["rollout_topk_log_probs"][3].tolist() == pytest.approx([-0.2, -1.5])
++    assert fields["rollout_support_complete"].tolist() == [False, False, False, False, True]
+ 
+ 
+ def test_agent_loop_output_as_dict_rejects_misaligned_rollout_topk():
+diff --git a/tests/experimental/agent_loop/test_tool_call_id_on_cpu.py b/tests/experimental/agent_loop/test_tool_call_id_on_cpu.py
+index 52ec4e1d6ba4ed2b22b92a5afc4af6715d259dec..b947ac994de971eb1e3b88fd31e9a81bc39952bf 100644
+--- a/tests/experimental/agent_loop/test_tool_call_id_on_cpu.py
++++ b/tests/experimental/agent_loop/test_tool_call_id_on_cpu.py
+@@ -157,6 +157,7 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
+             prompt_ids=[1, 2, 3],
+             response_mask=[],
+             response_logprobs=[],
++            response_topk_ids=None,
+             image_data=None,
+             user_turns=0,
+         )
+diff --git a/tests/utils/test_continuous_token_on_cpu.py b/tests/utils/test_continuous_token_on_cpu.py
+index efa4618ba21848cbb9ce83231060270111fe283e..c4996513f8c7057ec1154dade60be9ed193b9b2e 100644
+--- a/tests/utils/test_continuous_token_on_cpu.py
++++ b/tests/utils/test_continuous_token_on_cpu.py
+@@ -14,6 +14,7 @@
+ 
+ import logging
+ 
++import numpy as np
+ import pytest
+ 
+ from verl.utils.tokenizer.continuous_token import (
+@@ -2607,3 +2608,94 @@ def test_vl_builder_preserves_explicit_sampling_rate_over_processor_default():
+     )
+ 
+     assert builder.mm_processor_kwargs["sampling_rate"] == 24000
++
++
++def _topk_heads(head_n, k, start):
++    """Distinct assistant heads: row i holds ids start+i.. and log-probs -(start+i)."""
++    ids = (np.arange(head_n)[:, None] + start + np.arange(k)[None, :]).astype(np.int32)
++    return ids, -ids.astype(np.float32)
++
++
++def test_align_response_topk_follows_the_metadata_edits_over_a_multi_turn_episode():
++    k = 4
++    builder = create_continuous_token_builder(_TemplateTokenizer(), model_family="default")
++    turn1, turn2 = _topk_heads(3, k, start=100), _topk_heads(2, k, start=200)
++    turn1_support_complete, turn2_support_complete = np.array([True, False, True]), np.array([False, True])
++    merges = [
++        (MergeResult(token_ids=[], appended_token_count=3, kind="assistant"), turn1, turn1_support_complete),
++        (MergeResult(token_ids=[], appended_token_count=2, kind="context", inserted_token_ids=[9]), None, None),
++        # the next assistant merge first drops one stale prefix token (the last context token)
++        (
++            MergeResult(token_ids=[], appended_token_count=2, kind="assistant", removed_prefix_token_count=1),
++            turn2,
++            turn2_support_complete,
++        ),
++        # an aborted request: no tokens, no heads
++        (MergeResult(token_ids=[], appended_token_count=0, kind="assistant"), None, None),
++        (MergeResult(token_ids=[], appended_token_count=1, kind="context"), None, None),
++    ]
++    mask, logprobs = [], []
++    ids, log_probs = np.zeros((0, k), dtype=np.int32), np.zeros((0, k), dtype=np.float32)
++    support_complete = np.zeros(0, dtype=np.bool_)
++    for merge, heads, receipts in merges:
++        assistant_logprobs = heads[1][:, 0].tolist() if heads is not None else None
++        if merge.kind == "assistant" and heads is None:
++            assistant_logprobs = []
++        mask, logprobs = builder.align_response_metadata(merge, mask, logprobs, assistant_logprobs=assistant_logprobs)
++        ids, log_probs, support_complete = builder.align_response_topk(
++            merge,
++            ids,
++            log_probs,
++            support_complete,
++            assistant_topk_ids=None if heads is None else heads[0],
++            assistant_topk_log_probs=None if heads is None else heads[1],
++            assistant_support_complete=receipts,
++        )
++        assert len(ids) == len(log_probs) == len(support_complete) == len(mask)
++
++    assert mask == [1, 1, 1, 0, 0, 1, 1, 0]
++    trained_mask = np.asarray(mask, dtype=bool)
++    np.testing.assert_array_equal(ids[trained_mask], np.concatenate([turn1[0], turn2[0]]))
++    np.testing.assert_array_equal(log_probs[trained_mask], np.concatenate([turn1[1], turn2[1]]))
++    np.testing.assert_array_equal(
++        support_complete[trained_mask], np.concatenate([turn1_support_complete, turn2_support_complete])
++    )
++    np.testing.assert_array_equal(ids[~trained_mask], np.broadcast_to(np.arange(k), (int((~trained_mask).sum()), k)))
++    np.testing.assert_allclose(log_probs[~trained_mask], -np.log(k))
++    assert not support_complete[~trained_mask].any()
++
++
++def test_align_response_topk_leaves_the_support_unknown_without_provider_receipts():
++    k = 2
++    ids, log_probs = _topk_heads(2, k, start=0)
++    merge = MergeResult(token_ids=[], appended_token_count=2, kind="assistant")
++    empty_heads = (np.zeros((0, k), dtype=np.int32), np.zeros((0, k), dtype=np.float32), np.zeros(0, dtype=np.bool_))
++
++    _, _, support_complete = ContinuousTokenBuilder.align_response_topk(
++        merge, *empty_heads, assistant_topk_ids=ids, assistant_topk_log_probs=log_probs
++    )
++
++    assert support_complete.tolist() == [False, False]
++
++
++def test_align_response_topk_rejects_missing_or_misshapen_assistant_heads():
++    k = 4
++    empty_heads = (np.zeros((0, k), dtype=np.int32), np.zeros((0, k), dtype=np.float32), np.zeros(0, dtype=np.bool_))
++    merge = MergeResult(token_ids=[], appended_token_count=2, kind="assistant")
++
++    with pytest.raises(ValueError, match="required"):
++        ContinuousTokenBuilder.align_response_topk(merge, *empty_heads)
++    ids, log_probs = _topk_heads(3, k, start=0)
++    with pytest.raises(ValueError, match="shape"):
++        ContinuousTokenBuilder.align_response_topk(
++            merge, *empty_heads, assistant_topk_ids=ids, assistant_topk_log_probs=log_probs
++        )
++    ids, log_probs = _topk_heads(2, k, start=0)
++    with pytest.raises(ValueError, match="receipts"):
++        ContinuousTokenBuilder.align_response_topk(
++            merge,
++            *empty_heads,
++            assistant_topk_ids=ids,
++            assistant_topk_log_probs=log_probs,
++            assistant_support_complete=np.array([True]),
++        )
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index e131fffcc0177ab3d66c7534e1d5a679a72f0345..063ffc397d1cb90304e688a2860846f76a66d9b7 100644
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -165,8 +165,8 @@ class AgentLoopOutput(BaseModel):
+         if response_topk_ids is not None and response_topk_log_probs is not None:
+             from verl.trainer.ppo.score_centering import pad_rollout_topk
+ 
+-            if self.num_turns > 2:
+-                raise ValueError("rollout.topk_log_probs supports the single-turn agent loop only.")
++            # one head per response token, multi-turn included: context tokens carry placeholder heads
++            # (ContinuousTokenBuilder.align_response_topk)
+             if len(response_topk_ids) != output["responses"].size(0):
+                 raise ValueError(
+                     f"sampler top-k heads cover {len(response_topk_ids)} tokens, "
+diff --git a/verl/experimental/agent_loop/tool_agent_loop.py b/verl/experimental/agent_loop/tool_agent_loop.py
+index 00d15e5d16217870fc398e9418c73d5b6e40194a..d551d7e9f2e51b301c1d4030e59adb69b14951ff 100644
+--- a/verl/experimental/agent_loop/tool_agent_loop.py
++++ b/verl/experimental/agent_loop/tool_agent_loop.py
+@@ -19,6 +19,7 @@ from enum import Enum
+ from typing import Any, Optional
+ from uuid import uuid4
+ 
++import numpy as np
+ import torch
+ from PIL import Image
+ 
+@@ -84,6 +85,11 @@ class AgentData:
+         self.response_ids: list[int] = []
+         self.response_mask: list[int] = []
+         self.response_logprobs: list[float] = []
++        # Sampler top-k head and support receipt of every response token (score centering), shapes
++        # (len(response_mask), k) and (len(response_mask),); None when the rollout does not request heads
++        self.response_topk_ids: Optional[np.ndarray] = None
++        self.response_topk_log_probs: Optional[np.ndarray] = None
++        self.response_support_complete: Optional[np.ndarray] = None
+         self.turn_scores: list[float] = []
+         self.tool_rewards: list[float] = []
+         self.user_turns = 0
+@@ -154,6 +160,11 @@ class ToolAgentLoop(AgentLoopBase):
+             request_id=request_id,
+             tools_kwargs=tools_kwargs,
+         )
++        topk = sampling_params.get("topk_log_probs", 0)  # 0 on validation rollouts
++        if topk:
++            agent_data.response_topk_ids = np.zeros((0, topk), dtype=np.int32)
++            agent_data.response_topk_log_probs = np.zeros((0, topk), dtype=np.float32)
++            agent_data.response_support_complete = np.zeros(0, dtype=np.bool_)
+ 
+         # Per-sample tool selection: filter global tools by extra_info.tool_selection
+         extra_info = kwargs.get("extra_info", {}) or {}
+@@ -212,6 +223,17 @@ class ToolAgentLoop(AgentLoopBase):
+             extra_fields=agent_data.extra_fields,
+         )
+         output.extra_fields.update({"turn_scores": agent_data.turn_scores, "tool_rewards": agent_data.tool_rewards})
++        if agent_data.response_topk_ids is not None:
++            if len(agent_data.response_topk_ids) != len(agent_data.response_mask):
++                raise RuntimeError(
++                    f"{len(agent_data.response_topk_ids)} sampler top-k heads for "
++                    f"{len(agent_data.response_mask)} response tokens"
++                )
++            output.extra_fields["response_topk_ids"] = agent_data.response_topk_ids[: self.response_length]
++            output.extra_fields["response_topk_log_probs"] = agent_data.response_topk_log_probs[: self.response_length]
++            output.extra_fields["response_support_complete"] = agent_data.response_support_complete[
++                : self.response_length
++            ]
+         return output
+ 
+     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
+@@ -260,6 +282,12 @@ class ToolAgentLoop(AgentLoopBase):
+         else:
+             agent_data.metrics["num_preempted"] += output.num_preempted if output.num_preempted is not None else 0
+ 
++        # Sampler top-k heads and support receipts belong to this turn's tokens: they accumulate per response token,
++        # not as a first-turn extra field
++        assistant_topk_ids = output.extra_fields.pop("response_topk_ids", None)
++        assistant_topk_log_probs = output.extra_fields.pop("response_topk_log_probs", None)
++        assistant_support_complete = output.extra_fields.pop("response_support_complete", None)
++
+         if not agent_data.extra_fields:
+             agent_data.extra_fields.update(output.extra_fields)
+         else:
+@@ -284,6 +312,20 @@ class ToolAgentLoop(AgentLoopBase):
+         agent_data.response_mask = response_mask
+         if response_logprobs is not None:
+             agent_data.response_logprobs = response_logprobs
++        if agent_data.response_topk_ids is not None:
++            (
++                agent_data.response_topk_ids,
++                agent_data.response_topk_log_probs,
++                agent_data.response_support_complete,
++            ) = self.continuous_token_builder.align_response_topk(
++                merge_result,
++                agent_data.response_topk_ids,
++                agent_data.response_topk_log_probs,
++                agent_data.response_support_complete,
++                assistant_topk_ids=assistant_topk_ids,
++                assistant_topk_log_probs=assistant_topk_log_probs,
++                assistant_support_complete=assistant_support_complete,
++            )
+ 
+         if output.routed_experts is not None:
+             agent_data.routed_experts = output.routed_experts
+@@ -399,6 +441,17 @@ class ToolAgentLoop(AgentLoopBase):
+         agent_data.response_mask = response_mask
+         if agent_data.response_logprobs:
+             agent_data.response_logprobs = response_logprobs or []
++        if agent_data.response_topk_ids is not None:
++            (
++                agent_data.response_topk_ids,
++                agent_data.response_topk_log_probs,
++                agent_data.response_support_complete,
++            ) = self.continuous_token_builder.align_response_topk(
++                merge_result,
++                agent_data.response_topk_ids,
++                agent_data.response_topk_log_probs,
++                agent_data.response_support_complete,
++            )
+ 
+         # Keep original image objects for rollout and final multimodal postprocessing.
+         if new_images_this_turn:
+diff --git a/verl/trainer/config/rollout/rollout.yaml b/verl/trainer/config/rollout/rollout.yaml
+index 5e032a1d25d4cea13c4f45355fd084cfa878e893..dd0fc08651fa6fc267ffcf25004ce3f4c70d6294 100644
+--- a/verl/trainer/config/rollout/rollout.yaml
++++ b/verl/trainer/config/rollout/rollout.yaml
+@@ -252,7 +252,7 @@ multi_turn:
+ calculate_log_probs: True
+ 
+ # Sampler top-k log-probs per generated token, needed by algorithm.rollout_correction.score_centering.
+-# 0 disables; the paper uses 128 (32 also matches). vLLM only for now, single-turn agent loop only.
++# 0 disables; the paper uses 128 (32 also matches). vLLM only for now; the single-turn and the tool agent loops.
+ topk_log_probs: 0
+ 
+ # [Experimental] agent loop based rollout configs
+diff --git a/verl/utils/tokenizer/continuous_token.py b/verl/utils/tokenizer/continuous_token.py
+index 0e7a468bc2064245b537715e4144b8ce2a7dc551..647870c3af11691ec3af35f36eb78287eda5de2d 100644
+--- a/verl/utils/tokenizer/continuous_token.py
++++ b/verl/utils/tokenizer/continuous_token.py
+@@ -20,6 +20,8 @@ import logging
+ from dataclasses import dataclass, field
+ from typing import Any, Literal
+ 
++import numpy as np
++
+ from .chat_template import apply_chat_template
+ from .tokenizer import build_multimodal_processor_inputs, normalize_token_ids
+ 
+@@ -418,6 +420,68 @@ class ContinuousTokenBuilder:
+ 
+         return aligned_mask, aligned_logprobs
+ 
++    @staticmethod
++    def align_response_topk(
++        merge_result: MergeResult,
++        response_topk_ids: np.ndarray,
++        response_topk_log_probs: np.ndarray,
++        response_support_complete: np.ndarray,
++        *,
++        assistant_topk_ids: np.ndarray | None = None,
++        assistant_topk_log_probs: np.ndarray | None = None,
++        assistant_support_complete: np.ndarray | None = None,
++    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++        """Apply the edits of ``align_response_metadata`` to the sampler top-k heads and support receipts of the
++        response tokens."""
++        k = response_topk_ids.shape[1]
++        ids, log_probs, support_complete = response_topk_ids, response_topk_log_probs, response_support_complete
++
++        # the same edits, in the same order, as align_response_metadata
++        if merge_result.removed_prefix_token_count:
++            ids = ids[: -merge_result.removed_prefix_token_count]
++            log_probs = log_probs[: -merge_result.removed_prefix_token_count]
++            support_complete = support_complete[: -merge_result.removed_prefix_token_count]
++
++        placeholder_count = len(merge_result.inserted_token_ids)
++        if merge_result.kind == "assistant":
++            if assistant_topk_ids is None or assistant_topk_log_probs is None:
++                if merge_result.appended_token_count:
++                    raise ValueError("assistant top-k heads are required for an assistant Continuous Token merge")
++                # an aborted request returns no tokens and no heads
++                assistant_topk_ids = np.zeros((0, k), dtype=np.int32)
++                assistant_topk_log_probs = np.zeros((0, k), dtype=np.float32)
++            if assistant_topk_ids.shape != (merge_result.appended_token_count, k) or (
++                assistant_topk_log_probs.shape != assistant_topk_ids.shape
++            ):
++                raise ValueError(
++                    f"assistant top-k heads must have shape ({merge_result.appended_token_count}, {k}), "
++                    f"got {assistant_topk_ids.shape} and {assistant_topk_log_probs.shape}"
++                )
++            if assistant_support_complete is None:
++                assistant_support_complete = np.zeros(merge_result.appended_token_count, dtype=np.bool_)
++            if assistant_support_complete.shape != (merge_result.appended_token_count,):
++                raise ValueError(
++                    f"assistant support receipts must have shape ({merge_result.appended_token_count},), "
++                    f"got {assistant_support_complete.shape}"
++                )
++        elif merge_result.kind == "context":
++            placeholder_count += merge_result.appended_token_count
++        else:
++            raise ValueError(f"Unknown Continuous Token merge kind: {merge_result.kind!r}")
++
++        # uniform placeholder heads: distinct ids and finite log-probs keep the loss finite before masking
++        placeholder_ids = np.broadcast_to(np.arange(k, dtype=np.int32), (placeholder_count, k))
++        placeholder_log_probs = np.full((placeholder_count, k), -np.log(k), dtype=np.float32)
++        placeholder_support_complete = np.zeros(placeholder_count, dtype=np.bool_)
++        ids_parts, log_prob_parts = [ids, placeholder_ids], [log_probs, placeholder_log_probs]
++        support_complete_parts = [support_complete, placeholder_support_complete]
++        if merge_result.kind == "assistant":
++            ids_parts.append(assistant_topk_ids.astype(np.int32, copy=False))
++            log_prob_parts.append(assistant_topk_log_probs.astype(np.float32, copy=False))
++            support_complete_parts.append(assistant_support_complete.astype(np.bool_, copy=False))
++
++        return np.concatenate(ids_parts), np.concatenate(log_prob_parts), np.concatenate(support_complete_parts)
++
+     # === Multimodal hooks (VL subclasses override these) ===
+ 
+     @classmethod

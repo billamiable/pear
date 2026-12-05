@@ -180,14 +180,14 @@ __device__ __forceinline__ void chunk_partials(const float* __restrict__ x, int 
     count = above_count;
   }
 
-  // exp(x - tmax) as one FFMA and one exp2 each (every x -inf: tmax -inf, a shift of 0, every term 0); a NaN or +inf x
-  // makes the sum NaN
-  const float shift = tmax == -INFINITY ? 0.f : -tmax * kLog2e;
+  // exp(x - tmax) with the difference taken first, so that the max's term is exactly 1 and no log-prob exceeds 0
+  // (every x -inf: tmax -inf, an offset of 0, every term 0); a NaN or +inf x makes the sum NaN
+  const float offset = tmax == -INFINITY ? 0.f : tmax;
   float s = 0.f;
 #pragma unroll
   for (int k = 0; k < kVec; ++k) {
-    s += exp2f(fmaf(v[k].x, kLog2e, shift)) + exp2f(fmaf(v[k].y, kLog2e, shift)) +
-         exp2f(fmaf(v[k].z, kLog2e, shift)) + exp2f(fmaf(v[k].w, kLog2e, shift));
+    s += exp2f(__fsub_rn(v[k].x, offset) * kLog2e) + exp2f(__fsub_rn(v[k].y, offset) * kLog2e) +
+         exp2f(__fsub_rn(v[k].z, offset) * kLog2e) + exp2f(__fsub_rn(v[k].w, offset) * kLog2e);
   }
   const bool is_nonfinite = isnan(s);
   const float M = block_max(tmax, sh.red[0]);

@@ -1,3 +1,4 @@
+import contextlib
 import inspect
 import pathlib
 import pkgutil
@@ -12,14 +13,14 @@ import pytest
 import tomllib
 import torch
 import vllm
-from vllm.config import CacheConfig, get_current_vllm_config
+from vllm.config import CacheConfig, MultiModalConfig, get_current_vllm_config
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.model_executor.layers import fused_qk_norm_rope
-from vllm.model_executor.layers.mamba.abstract import get_mamba_prefill_checkpoint_alignment
+from vllm.model_executor.layers.mamba.abstract import get_kv_cache_checkpoint_alignment
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.models import ModelRegistry, qwen3_next
-from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
+from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from vllm.models import qwen3_5
@@ -34,7 +35,8 @@ from vllm.v1.attention.backends.flashinfer import FlashInferImpl
 from vllm.v1.attention.backends.gdn_attn import FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import model_runner
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
@@ -101,6 +103,7 @@ DRAFT_ARCHITECTURE = Qwen3_5RolloutKernels.DRAFT_ARCHITECTURE  # their MTP draft
 SORT_MIN_ROWS = AttentionStep.SORT_MIN_ROWS  # decode rows from which the longest contexts launch first
 MAX_NUM_SEQS = 128  # the replicas' decode slots
 TOKEN_BUDGET = 8192  # their max_num_batched_tokens
+MAX_MODEL_LEN = 164096  # their max_model_len (the 27B recipe's)
 DECODE_SIZES = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128]  # request counts of vLLM's decode graphs up to MAX_NUM_SEQS
 # the token-strided capture sizes of 128 and of 64 decode slots: 1, 2, 4, every 8 below 256, then every 16, up to twice
 # the slots (vLLM's VllmConfig._set_cudagraph_sizes)
@@ -110,6 +113,8 @@ NO_LOGPROBS = -1  # vLLM's max_num_logprobs of a batch without log-probs
 VISION_START, VISION_END, IMAGE, VIDEO = 151652, 151653, 151655, 151656  # the model's vision token ids
 MERGE = 2  # the vision tower's spatial merge
 NUM_DIMS = 3  # Qwen3-VL's M-RoPE sections
+VIDEO_PRUNING_METHOD = "vidcom2"  # a video pruning method other than vLLM's default (evs)
+VIDEO_PRUNING_RATE = 0.5  # the share of a video's tokens the pruning drops
 # every GPU backend on a GPU it supports, its model state and sampler
 GPU_BACKENDS = [
     pytest.param(DeviceCapability(10, 3), BlackwellRolloutGpuBackend, id="blackwell"),
@@ -127,6 +132,7 @@ NUM_SPECULATIVE_TOKENS = 3  # the MTP drafter's tokens a step
 DEEP_DRAFT_TOKENS = 7  # a deeper drafter's tokens a step
 # Qwen3.8-27B's Gated DeltaNet: its key and value heads (all ranks'), their head dim and its causal conv's taps
 GDN_K_HEADS, GDN_V_HEADS, GDN_HEAD_DIM, CONV_WIDTH = 16, 48, 128, 4
+MAMBA_BLOCK_SIZE = 512  # tokens per Mamba block of the engine config: the prefix cache's state boundaries
 KV_HEADS = 1  # its attention's KV heads on one of an H100 replica's four ranks
 
 
@@ -140,6 +146,7 @@ def drafter_config(custom_method: str | None, method: str = "mtp") -> types.Simp
         enable_adaptive_verification=False,
         rejection_sample_method="standard",
         draft_sample_method="greedy",
+        fly_window_size=None,
         fly_entropy_threshold=None,
         fly_entropy_top_k=None,
     )
@@ -161,12 +168,15 @@ def engine_config(tp: int, architecture: str = ARCHITECTURE) -> types.SimpleName
         parallel_config=types.SimpleNamespace(
             tensor_parallel_size=tp, pipeline_parallel_size=1, enable_batch_sharded_sampling=False
         ),
-        # vLLM's default KV cache (the model's dtype), the checkpoint's mamba_ssm_dtype for the recurrent states
+        # vLLM's default KV cache (the model's dtype), the checkpoint's mamba_ssm_dtype for the recurrent states, without
+        # vLLM's ReplaySSM
         cache_config=types.SimpleNamespace(
-            cache_dtype="auto", mamba_cache_dtype="auto", mamba_ssm_cache_dtype="float32"
+            cache_dtype="auto", mamba_cache_dtype="auto", mamba_ssm_cache_dtype="float32", use_replayssm=False
         ),
         lora_config=None,
         speculative_config=None,
+        # vLLM's FlashInfer attention on its TRT-LLM kernels (not --attention-backend CAKE)
+        attention_config=types.SimpleNamespace(flashinfer_paged_backend="trtllm-gen"),
     )
 
 
@@ -203,6 +213,7 @@ def test_the_replica_selects_the_gpu_backend_of_its_gpu_and_engine_config(
         ("parallel_config", "pipeline_parallel_size", 2, "one pipeline stage"),
         ("parallel_config", "enable_batch_sharded_sampling", True, "batch-sharded sampling"),
         ("cache_config", "mamba_ssm_cache_dtype", "auto", "states of"),  # bf16 recurrent states
+        ("cache_config", "use_replayssm", True, "states of"),  # vLLM's ReplaySSM rings beside the states
         ("cache_config", "cache_dtype", "fp8", "KV cache of bfloat16, not fp8"),  # an fp8 KV cache
         ("cache_config", "cache_dtype", "float16", "KV cache of bfloat16, not float16"),
         (None, "lora_config", object(), "LoRA"),
@@ -256,6 +267,16 @@ def test_a_drafter_s_replica_fails_to_start_where_vllm_s_gdn_decode_kernel_is_no
     vllm_config.speculative_config = drafter_config(SPECULATIVE_METHOD)
 
     with pytest.raises(ValueError, match="speculative_config's drafts under VLLM_GDN_DECODE_KERNEL=cuda, not triton"):
+        Qwen3_5RolloutKernels.select_gpu_backend(vllm_config)
+
+
+def test_the_blackwell_backend_refuses_vllms_cake_attention(monkeypatch):
+    # --attention-backend CAKE: vLLM's FlashInfer attention on Cake's kernels, which the TRT-LLM launchers bypass
+    monkeypatch.setattr(current_platform, "get_device_capability", lambda device_id=0: DeviceCapability(10, 3))
+    vllm_config = engine_config(BlackwellRolloutGpuBackend.tensor_parallel_size)
+    vllm_config.attention_config.flashinfer_paged_backend = "cake"
+
+    with pytest.raises(ValueError, match="FlashInfer's trtllm-gen, not cake"):
         Qwen3_5RolloutKernels.select_gpu_backend(vllm_config)
 
 
@@ -413,6 +434,15 @@ def test_with_a_drafter_the_gpu_backend_s_rejection_sampler_verifies_over_its_sa
     [
         ({}, True),  # greedy drafts, the lossless rule: the replicas' drafter
         ({"rejection_sample_method": "synthetic", "synthetic_acceptance_rates": [0.6, 0.4, 0.3]}, True),
+        (
+            {
+                "rejection_sample_method": "synthetic",
+                "synthetic_acceptance_rates": [0.6, 0.4, 0.3],
+                "fly_window_size": NUM_SPECULATIVE_TOKENS - 1,  # FLy's entropy cost paid beside synthetic acceptance
+            },
+            False,
+        ),
+        ({"rejection_sample_method": "fly", "fly_window_size": NUM_SPECULATIVE_TOKENS - 1}, False),
         ({"rejection_sample_method": "block"}, False),
         ({"draft_sample_method": "probabilistic"}, False),  # drafts sampled from the drafter's distribution
         ({"enable_adaptive_verification": True}, False),
@@ -578,6 +608,7 @@ def attention_groups(cg_support: AttentionCGSupport) -> list[list[types.SimpleNa
         layer_names=["layer"],
         kv_cache_spec=None,
         backend=types.SimpleNamespace(__name__="Backend"),
+        metadata_builders=[builder],
         get_metadata_builder=lambda ubatch_idx=0: builder,
     )
     return [[group]]
@@ -593,7 +624,7 @@ def graph_manager(
     prefill_sizes = compilation_config["prefill_cudagraph_capture_token_sizes"]
 
     manager = manager_cls.__new__(manager_cls)
-    manager.vllm_config = types.SimpleNamespace(uniform_decode_query_len=1, cache_config=CacheConfig())
+    manager.vllm_config = types.SimpleNamespace(model_config=types.SimpleNamespace(max_model_len=MAX_MODEL_LEN))
     manager.compilation_config = types.SimpleNamespace(
         prefill_cudagraph_capture_token_sizes=prefill_sizes,
         decode_cudagraph_capture_request_sizes=compilation_config.get(
@@ -749,25 +780,50 @@ def test_the_gdn_builders_count_the_decode_rows_as_vllms(query_lens, seq_lens, i
 
 
 def engine_of_layer(gdn_layer) -> types.SimpleNamespace:
-    """The parts of a VllmConfig through which vLLM finds its Mamba layers: one GDN layer."""
+    """The parts of a VllmConfig from which vLLM builds its Mamba layers' KV cache configs: one GDN layer, prefix
+    caching, a drafter."""
+    cache_config = types.SimpleNamespace(
+        enable_prefix_caching=True,
+        use_replayssm=False,
+        prefix_match_unit=None,
+        mamba_block_size=MAMBA_BLOCK_SIZE,
+        mamba_page_size_padded=None,
+    )
     compilation_config = types.SimpleNamespace(
         static_forward_context={"language_model.model.layers.0.linear_attn": gdn_layer}
     )
 
-    return types.SimpleNamespace(compilation_config=compilation_config)
+    return types.SimpleNamespace(
+        cache_config=cache_config, compilation_config=compilation_config, num_speculative_tokens=NUM_SPECULATIVE_TOKENS
+    )
 
 
 @pytest.mark.parametrize("layer_cls", [BlackwellGDNAttention, HopperGDNAttention])
-def test_the_gdn_layers_take_no_prefill_checkpoints(layer_cls):
-    # vLLM's layer with FlashInfer's prefill in align mode: the scheduler stops splitting prefills at block boundaries
-    vllm_layer = QwenGatedDeltaNetAttention.__new__(QwenGatedDeltaNetAttention)
-    vllm_layer._checkpoint_alignment = FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
-    layer = layer_cls.__new__(layer_cls)
-    layer._checkpoint_alignment = FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
+def test_the_gdn_layers_hold_one_state_slot_and_no_prefill_checkpoint(monkeypatch, layer_cls):
+    # vLLM's layer with FlashInfer's prefill: a state slot per draft token, and a checkpoint block on the prefix-cache
+    # grid, at which the scheduler stops splitting prefills (a layer's states of any shape)
+    monkeypatch.setattr(QwenGatedDeltaNetAttention, "get_state_shape", lambda layer: ((CONV_WIDTH - 1, 8), (2, 4, 4)))
+    monkeypatch.setattr(
+        QwenGatedDeltaNetAttention, "get_state_dtype", lambda layer: HopperRolloutGpuBackend.STATE_DTYPES
+    )
+    vllm_layer, layer = QwenGatedDeltaNetAttention.__new__(QwenGatedDeltaNetAttention), layer_cls.__new__(layer_cls)
+    for gdn_layer in (vllm_layer, layer):
+        gdn_layer._checkpoint_alignment = FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
+        gdn_layer.requires_grid_checkpoint_alignment = True
 
-    # the backends' prefill kernels write a sequence's final state only: the scheduler splits every prefill there
-    assert get_mamba_prefill_checkpoint_alignment(engine_of_layer(vllm_layer)) == FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
-    assert get_mamba_prefill_checkpoint_alignment(engine_of_layer(layer)) is None
+    vllm_params = vllm_layer.get_kv_cache_config(engine_of_layer(vllm_layer)).manager_config.params
+    params = layer.get_kv_cache_config(engine_of_layer(layer)).manager_config.params
+
+    # the backends replay a verify block from a request's one slot and write a prefill's final state only: the KV cache
+    # manager, the scheduler, vLLM's model state and the GDN builders see neither
+    assert vllm_params == MambaManager.Params(
+        enable_prefix_caching=True,
+        num_speculative_blocks=NUM_SPECULATIVE_TOKENS,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=MAMBA_BLOCK_SIZE,
+    )
+    assert params == MambaManager.Params(enable_prefix_caching=True)
+    assert get_kv_cache_checkpoint_alignment(engine_of_layer(layer)) is None
 
 
 @pytest.mark.parametrize("layer_cls", [BlackwellGDNAttention, HopperGDNAttention])
@@ -799,7 +855,7 @@ def test_the_decoder_layer_builds_the_rollout_attention_and_mlp(monkeypatch):
         layer.use_fused_output_gate = False
 
     monkeypatch.setattr(Qwen3NextAttention, "__init__", unfused_attention)
-    monkeypatch.setattr(Qwen2MoeMLP, "__init__", lambda mlp, **kwargs: torch.nn.Module.__init__(mlp))
+    monkeypatch.setattr(Qwen3MoeMLP, "__init__", lambda mlp, **kwargs: torch.nn.Module.__init__(mlp))
     monkeypatch.setattr(rollout_model, "Qwen3_5RMSNorm", lambda *args, **kwargs: torch.nn.Identity())
     monkeypatch.setattr(rollout_model, "mrope_positions_factor", lambda vllm_config: 1)
     text_config = types.SimpleNamespace(
@@ -818,6 +874,31 @@ def test_the_decoder_layer_builds_the_rollout_attention_and_mlp(monkeypatch):
     # from FlashInfer's: each rounded to bf16 once
     assert type(layer.self_attn) is Qwen3_5RolloutAttention and layer.self_attn.use_fused_output_gate
     assert type(layer.mlp) is Qwen3_5RolloutMLP
+
+
+def test_the_vision_language_model_takes_vllms_video_pruning_settings(monkeypatch):
+    # vLLM's EVS reads the pruning method beside the rate once pruning is on (Qwen3VLForConditionalGeneration); the
+    # model built without its tower, language model and tokenizer, which need an engine
+    model_cls = rollout_model.Qwen3_5RolloutForConditionalGeneration
+    monkeypatch.setattr(rollout_model, "cached_tokenizer_from_config", lambda model_config: None)
+    monkeypatch.setattr(rollout_model, "build_mm_input_norm", lambda model_config: None)
+    monkeypatch.setattr(model_cls, "_mark_tower_model", lambda model, *args: contextlib.nullcontext())
+    monkeypatch.setattr(model_cls, "_mark_language_model", lambda model, vllm_config: contextlib.nullcontext())
+    monkeypatch.setattr(model_cls, "vision_cls", staticmethod(lambda *args, **kwargs: torch.nn.Identity()))
+    language_model = types.SimpleNamespace(make_empty_intermediate_tensors=None)
+    monkeypatch.setattr(model_cls, "causal_lm_cls", staticmethod(lambda **kwargs: language_model))
+    multimodal_config = MultiModalConfig(
+        video_pruning_rate=VIDEO_PRUNING_RATE, video_pruning_method=VIDEO_PRUNING_METHOD
+    )
+    vision_config = types.SimpleNamespace(deepstack_visual_indexes=[], out_hidden_size=64)
+    model_config = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(vision_config=vision_config), get_multimodal_config=lambda: multimodal_config
+    )
+
+    model = model_cls(vllm_config=types.SimpleNamespace(model_config=model_config, quant_config=None))
+
+    assert model.is_multimodal_pruning_enabled
+    assert (model.video_pruning_method, model.video_pruning_rate) == (VIDEO_PRUNING_METHOD, VIDEO_PRUNING_RATE)
 
 
 def test_vllm_calls_its_fused_q_k_norm_rope_kernel_only_where_the_rollout_attention_overrides():
@@ -854,7 +935,7 @@ def test_the_drafter_s_layers_are_the_rollout_attention_and_mlp_on_an_fp32_rotar
         torch.nn.Module.__init__(drafter)
         layer = torch.nn.Module()
         layer.self_attn = Qwen3NextAttention.__new__(Qwen3NextAttention)
-        layer.mlp = Qwen2MoeMLP.__new__(Qwen2MoeMLP)
+        layer.mlp = Qwen3MoeMLP.__new__(Qwen3MoeMLP)
         for module in (layer.self_attn, layer.mlp):
             torch.nn.Module.__init__(module)
         layer.self_attn.use_fused_output_gate = False
@@ -1185,10 +1266,10 @@ def test_the_blackwell_gdn_layer_keeps_no_kv_cache_vllm_released():
 
 
 def hopper_attention_page(num_speculative_tokens: int) -> int:
-    """The tokens per page of an H100 replica's attention as vLLM 0.34 derives them for Qwen3.8-27B at TP4 with a
+    """The tokens per page of an H100 replica's attention as vLLM derives them for Qwen3.8-27B at TP4 with a
     drafter's tokens: the hybrid KV cache block that holds a Gated DeltaNet state (Platform._align_hybrid_block_size
     from FlashAttention's preferred block), which FlashAttention-3 takes whole (select_common_block_size)."""
-    attention_bytes = FullAttentionSpec(
+    attention_bytes = AttentionSpec(
         block_size=1, num_kv_heads=KV_HEADS, head_size=HEAD_DIM, dtype=torch.bfloat16
     ).page_size_bytes
     shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
@@ -1333,7 +1414,7 @@ class RecordedRopeState:
     def stage_write(self, row: int, start: int, positions: np.ndarray) -> None:
         self.staged.append((row, start, positions))
 
-    def init_prefill_positions(self, req_idx, model, prefill_token_ids, mm_features) -> None:
+    def init_prefill_positions(self, req_idx, model, prefill_token_ids, mm_features, position_delta=None) -> None:
         self.whole_prompts.append(req_idx)
 
 
@@ -1346,7 +1427,8 @@ def hopper_model_state(rope_state: RecordedRopeState, model) -> HopperRolloutMod
         mm_pruner=None,
         prompt_embeds_state=None,
         num_accepted_tokens_gpu=torch.zeros(2, dtype=torch.int32),
-        _align_mode=False,
+        prefix_caching=False,
+        mm_prefix_ranges=None,  # Qwen3.5 attends causally over its media
         replay_state=None,
     )
 

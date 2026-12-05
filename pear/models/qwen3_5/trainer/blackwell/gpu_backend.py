@@ -1,4 +1,4 @@
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionAttention
+from veomni.models.transformers.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionAttention
 
 from pear.models.qwen3_5.gpu_generation import GpuGeneration
 from pear.models.qwen3_5.trainer.blackwell.delta_rule import BlackwellDeltaRule, CudnnGDNGraphs

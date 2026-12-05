@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Stage 3 of Qwen3.8-27B's training continued under a length penalty, from a checkpoint of stage 3 (CKPT) on as many
-# trainer machines: of two successes of a group the shorter one is reinforced more (LENGTH_PENALTY_COEFF below), which
-# shortens the model's thinking. GRPO on LIBERO's four suites (libero_all, 2000 episodes) and RoboDojo's pickup_align
-# (328 episodes) as one dataset, which the DAPO filter samples as it finds signal, at the 256k budget with token-mean
-# (RoboDojo's episodes stop at 160k tokens), 128 groups x 8 per step: the actor on the trainer machines, standalone vLLM
-# replicas (verl's separate_async with hybrid_engine=False) and LIBERO's simulators on the rollout machines, RoboDojo's
-# on machines of their own. Run it on the Ray head of a cluster started with scripts/start_ray_node.sh
-# (examples/README.md). Extra arguments are Hydra overrides; a new RUN starts from CKPT, an existing one resumes from
-# RUN/ckpt:
+# Stage 3 of Qwen3.8-27B's training (or of MODEL_FILE's model) continued under a length penalty, from a checkpoint of
+# stage 3 (CKPT) on as many trainer machines: of two successes of a group the shorter one is reinforced more
+# (LENGTH_PENALTY_COEFF below), which shortens the model's thinking. GRPO on LIBERO's four suites (libero_all, 2000
+# episodes) and RoboDojo's pickup_align (328 episodes) as one dataset, which the DAPO filter samples as it finds signal,
+# at the 256k budget with token-mean (RoboDojo's episodes stop at 160k tokens), 128 groups x 8 per step: the actor on
+# the trainer machines, standalone vLLM replicas (verl's separate_async with hybrid_engine=False) and LIBERO's
+# simulators on the rollout machines, RoboDojo's on machines of their own. Run it on the Ray head of a cluster started
+# with scripts/start_ray_node.sh (examples/README.md). Extra arguments are Hydra overrides; a new RUN starts from CKPT,
+# an existing one resumes from RUN/ckpt:
 #   WORK_DIR=<work dir> GPU=<gb300 | h100> TRAINER_NNODES=<stage 3's trainer machines> \
 #     ROLLOUT_NNODES=<rollout machines> SIM_NNODES=<RoboDojo machines> CKPT=<run 3>/ckpt/global_step_<step> \
 #     RUN=<run dir> bash examples/models/qwen3_8_27b_pear/train/run_length_penalty.sh
@@ -26,8 +26,9 @@ ROLLOUT_NNODES=${ROLLOUT_NNODES:?the machines started as rollout}
 SIM_NNODES=${SIM_NNODES:?the RoboDojo simulator machines}
 # the checkpoint of stage 3 a new run starts from, which none of its saves removes
 CKPT=${CKPT:?a checkpoint of stage 3: <run>/ckpt/global_step_<step>}
-# the model's architecture and tokenizer; its weights are the checkpoint's
-MODEL=${MODEL:-$WORK_DIR/models/Qwen3.8-27B}
+# the model's file of examples/models: its repository, arguments and sizes, and its architecture and tokenizer unless
+# MODEL names others (the repository's download); its weights are the checkpoint's
+MODEL_FILE=${MODEL_FILE:-$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh}
 VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
 # the head's own disk: the LOCAL_DIR scripts/start_ray_node.sh got there, with the caches of what is compiled
 LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
@@ -60,7 +61,7 @@ LOGGER=${LOGGER:-'["console","file","tensorboard"]'}
 MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 # the model on this GPU: its arguments, its sizes, its answer parser and its image tokens
 # shellcheck source=../qwen3_8_27b.sh
-source "$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
+source "$MODEL_FILE"
 
 # ---- derived ----
 # the run's RoboDojo servers, a GPU of a simulator machine each, whose Apps, an episode each, cap RoboDojo's sessions

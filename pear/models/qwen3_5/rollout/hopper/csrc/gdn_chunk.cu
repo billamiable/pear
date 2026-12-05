@@ -121,8 +121,8 @@ struct Layout {
 };
 
 // ================================================================================================================
-// gdn_chunk_prep (per chunk and value head): g_cum, A = beta k k^T (tf32) masked and decayed, Ai = (I + A)^-1 (bf16),
-// w = Ai (beta exp(g) k), u = Ai (beta v), and the output's masked decayed q k^T (bf16)
+// gdn_chunk_prep (per chunk and value head): g_cum, A = k k^T (bf16 dot) decayed, scaled by beta and masked,
+// Ai = (I + A)^-1 (bf16), w = Ai (beta exp(g) k), u = Ai (beta v), and the output's masked decayed q k^T (bf16)
 constexpr int PREP_THREADS = 256;
 
 struct PrepParams {
@@ -143,19 +143,19 @@ struct PrepSmem {
   bf16 q[BT * LD128];
   bf16 k[BT * LD128];
   bf16 v[BT * LD128];   // then beta v (bf16)
-  // kb, ai, dg, od, y hold, until they are written, the KKT's B operand: k (fp32) as wgmma core matrices
+  // kb holds, until it is written, the KKT's operands: k (bf16) as wgmma core matrices
   bf16 kb[BT * LD128];  // beta exp(g) k (bf16)
   bf16 ai[BT * LD64];   // (I + A)^-1 (bf16)
   float dg[4][256];     // the inverse's diagonal blocks (fp32, with the identity)
   float od[6][256];     // its blocks below: Ai21, Ai32, Ai43, Ai31, Ai42, Ai41 (fp32)
   float y[3][256];      // Y31, Y42, Y41 (the sums Ai31, Ai42, Ai41 are products of)
-  float A[BT * LDA];    // beta k k^T, masked and decayed (fp32)
+  float A[BT * LDA];    // k k^T decayed, scaled by beta and masked (fp32)
   float g[BT];
   float gc[BT];
   float eg[BT];
   float beta[BT];
 };
-static_assert(offsetof(PrepSmem, A) - offsetof(PrepSmem, kb) >= BT * DK * 4, "the KKT's fp32 B operand fits");
+static_assert(sizeof(PrepSmem::kb) >= BT * DK * sizeof(bf16), "the KKT's bf16 operands fit");
 static_assert(offsetof(PrepSmem, kb) % 128 == 0, "core matrices aligned");
 
 // wgmma (sm_90a) descriptors: an operand without swizzle in 8-row x 16-byte core matrices (LBO the byte stride between
@@ -174,15 +174,16 @@ template <int N>
 __device__ __forceinline__ void wgmma_wait() {
   asm volatile("wgmma.wait_group.sync.aligned %0;\n" ::"n"(N) : "memory");
 }
-// d[64 x 32] (+)= a (tf32, registers as mma.sync's m16n8k8 A per warp) x B (tf32, smem descriptor)
-__device__ __forceinline__ void wgmma_tf32_m64n32k8(float (&d)[16], const uint32_t (&a)[4], uint64_t db, int acc) {
+// d[64 x 32] += A (bf16, shared memory) x B (bf16, shared memory); TA / TB: the operand is MN-major
+template <int TA, int TB>
+__device__ __forceinline__ void wgmma_bf16_m64n32k16(float (&d)[16], uint64_t da, uint64_t db) {
   asm volatile(
-      "{\n.reg .pred p;\nsetp.ne.b32 p, %21, 0;\n"
-      "wgmma.mma_async.sync.aligned.m64n32k8.f32.tf32.tf32 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, "
-      "%13, %14, %15}, {%16, %17, %18, %19}, %20, p, 1, 1;\n}\n"
+      "{\n.reg .pred p;\nsetp.ne.b32 p, 1, 0;\n"
+      "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, "
+      "%13, %14, %15}, %16, %17, p, 1, 1, %18, %19;\n}\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]),
         "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(db), "r"(acc));
+      : "l"(da), "l"(db), "n"(TA), "n"(TB));
 }
 
 // a row segment of a 16x16 fp32 product as Triton's FMA dot computes each element: fma over k = 0..15 in order from
@@ -325,33 +326,29 @@ __global__ void __launch_bounds__(PREP_THREADS, 2) prep_kernel(PrepParams p) {
       if (lane + 32 < Tc) p.g_cum[(int64_t)(t0 + lane + 32) * HV + hv] = x1;
     }
 
-    // ---- A = (beta k) k^T in tf32 as Triton's dot did it: wgmma m64n32k8 per warpgroup (8 warps: columns 32wg..),
-    // 16 k8 steps, A (beta k, fp32) from registers, B (k, fp32) from shared memory core matrices
+    // ---- A = k k^T as Triton's bf16 dot computes it: wgmma m64n32k16 per warpgroup (8 warps: columns 32wg..), 8
+    // k16 steps, both operands k (bf16) from shared memory core matrices; then decayed and scaled by beta, as FLA
     {
-      float* kf = reinterpret_cast<float*>(s.kb);
-      // k -> fp32 core matrices: element (n, c) at (n / 8) * 1024 + (c / 4) * 32 + (n % 8) * 4 + c % 4 floats
+      bf16* kc = s.kb;
+      // k -> bf16 core matrices: element (n, c) at (n / 8) * 1024 + (c / 8) * 64 + (n % 8) * 8 + c % 8
 #pragma unroll
-      for (int i = 0; i < 2048 / PREP_THREADS; i++) {
-        const int qd = tid + i * PREP_THREADS, n8 = qd >> 8, rem = qd & 255, c4 = rem >> 3, r = rem & 7;
-        const int n = 8 * n8 + r;
-        const uint2 kk = *reinterpret_cast<const uint2*>(&s.k[n * LD128 + 4 * c4]);
-        *reinterpret_cast<float4*>(&kf[n8 * 1024 + c4 * 32 + r * 4]) =
-            make_float4(lo_f(kk.x), hi_f(kk.x), lo_f(kk.y), hi_f(kk.y));
+      for (int i = 0; i < BT * DK / 8 / PREP_THREADS; i++) {
+        const int chunk = tid + i * PREP_THREADS, n8 = chunk >> 7, c8 = (chunk >> 3) & 15, r = chunk & 7;
+        *reinterpret_cast<uint4*>(&kc[n8 * 1024 + c8 * 64 + r * 8]) =
+            *reinterpret_cast<const uint4*>(&s.k[(8 * n8 + r) * LD128 + 8 * c8]);
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      __syncthreads();  // kf; g_cum (warp 7)
+      __syncthreads();  // kc; g_cum (warp 7)
       const int wg = warp >> 2, wl = warp & 3;
-      const int r0 = 16 * wl + g8, r1 = r0 + 8;
-      const float be0 = s.beta[r0], be1 = s.beta[r1];
-      const uint32_t kf_base = smem_u32(kf) + wg * 4 * 4096;
+      const uint32_t kc_base = smem_u32(kc);
       float acc[16], am_acc[4][4];
 #pragma unroll
       for (int e = 0; e < 16; e++) acc[e] = am_acc[e >> 2][e & 3] = 0.f;
       // the output's q k^T (bf16, 8 k16 steps) by mma.sync in the wgmma accumulator's layout (warp (wg, wl): rows
       // 16 wl .., columns 32 wg + 8 jj ..), only the m16n8 tiles at or left of the diagonal, beside the wgmma
-      auto am_steps = [&](int ks0) {
+      auto am_steps = [&]() {
 #pragma unroll
-        for (int ks = ks0; ks < ks0 + 4; ks++) {
+        for (int ks = 0; ks < DK / 16; ks++) {
           uint32_t a4[4];
           ldsm_x4(a4, a_addr(s.q, LD128, 16 * wl, 16 * ks, lane));
 #pragma unroll
@@ -364,32 +361,18 @@ __global__ void __launch_bounds__(PREP_THREADS, 2) prep_kernel(PrepParams p) {
           }
         }
       };
-      // 8 k steps' A fragments in their own registers at a time: a wgmma reads its A registers asynchronously, so
-      // reusing them makes the next step wait for it
+      wgmma_fence();
 #pragma unroll
-      for (int half = 0; half < 2; half++) {
-        uint32_t a[8][4];
-#pragma unroll
-        for (int kq = 0; kq < 8; kq++) {
-          const int c = (8 * half + kq) * 8 + t4;
-          a[kq][0] = __float_as_uint(f_mul(bf2f(s.k[r0 * LD128 + c]), be0));
-          a[kq][1] = __float_as_uint(f_mul(bf2f(s.k[r1 * LD128 + c]), be1));
-          a[kq][2] = __float_as_uint(f_mul(bf2f(s.k[r0 * LD128 + c + 4]), be0));
-          a[kq][3] = __float_as_uint(f_mul(bf2f(s.k[r1 * LD128 + c + 4]), be1));
-        }
-        wgmma_fence();
-#pragma unroll
-        for (int kq = 0; kq < 8; kq++) {
-          const int ks = 8 * half + kq;
-          wgmma_tf32_m64n32k8(acc, a[kq], desc_core(kf_base + 2 * ks * 128, 128, 4096), ks);
-        }
-        wgmma_commit();
-        am_steps(4 * half);
-        wgmma_wait<0>();
+      for (int ks = 0; ks < DK / 16; ks++) {
+        wgmma_bf16_m64n32k16<0, 0>(acc, desc_core(kc_base + ks * 256, 128, 2048),
+                                   desc_core(kc_base + wg * 4 * 2048 + ks * 256, 128, 2048));
       }
+      wgmma_commit();
+      am_steps();
       wgmma_wait<0>();
-      // exp(g_i - g_j) once for A = beta k k^T (strictly lower) and the output's Am = q k^T (lower incl. the diagonal),
-      // both masked to the chunk's rows; Am to global (bf16, the whole 64 x 64 tile, zeros above the diagonal)
+      // exp(g_i - g_j) once for A = k k^T (strictly lower, then times beta_i) and the output's Am = q k^T (lower incl.
+      // the diagonal), both masked to the chunk's rows; Am to global (bf16, the whole 64 x 64 tile, zeros above the
+      // diagonal)
       bf16* am = p.am + ((int64_t)i_tg * HV + hv) * BT * BT;
 #pragma unroll
       for (int jj = 0; jj < 4; jj++) {
@@ -401,7 +384,7 @@ __global__ void __launch_bounds__(PREP_THREADS, 2) prep_kernel(PrepParams p) {
           amv[e] = 0.f;
           if (j <= i && i < Tc && j < Tc) {
             const float ex = t_exp(f_sub(s.gc[i], s.gc[j]));
-            if (i > j) val = f_mul(acc[4 * jj + e], ex);
+            if (i > j) val = f_mul(f_mul(acc[4 * jj + e], ex), s.beta[i]);
             amv[e] = f_mul(am_acc[jj][e], ex);
           }
           // the diagonal blocks (read by the forward substitution only) negated once here: -A as it computes it
@@ -621,17 +604,6 @@ struct StateSmem {
 // byte offset of 16-byte chunk j of row r in a 128B-swizzled block of 128-byte rows (1024-byte aligned)
 __device__ __forceinline__ int sw128(int r, int j) { return r * 128 + ((j ^ (r & 7)) << 4); }
 
-// d[64 x 32] += A (bf16, shared memory) x B (bf16, shared memory); TA / TB: the operand is MN-major
-template <int TA, int TB>
-__device__ __forceinline__ void wgmma_bf16_m64n32k16(float (&d)[16], uint64_t da, uint64_t db) {
-  asm volatile(
-      "{\n.reg .pred p;\nsetp.ne.b32 p, 1, 0;\n"
-      "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, "
-      "%13, %14, %15}, %16, %17, p, 1, 1, %18, %19;\n}\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]),
-        "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
-      : "l"(da), "l"(db), "n"(TA), "n"(TB));
-}
 // pins accumulator registers around asynchronous wgmma (no instruction)
 __device__ __forceinline__ void fence_acc(float (&d)[16]) {
 #pragma unroll

@@ -18,11 +18,12 @@ algorithm:
     metric: reward
     max_num_gen_batches: 0
   # score centering on the sampler's top log-probs per generated token; it needs bypass-mode REINFORCE, the same
-  # update as the decoupled PPO loss at one update per step. The driver's settings here and the actor's below must
-  # agree (verl.utils.config checks)
+  # update as the decoupled PPO loss at one update per step. The actor's settings below are these (verl.utils.config
+  # checks that they agree)
   rollout_correction:
     bypass_mode: true
     loss_type: reinforce
+    rollout_is: null  # no IS weights: TIS stays off
     score_centering: true
 
 trainer:
@@ -46,23 +47,18 @@ actor_rollout_ref:
     enable_gradient_checkpointing: true
   actor:
     use_dynamic_bsz: true
-    fsdp_config:
-      strategy: fsdp2
-      # the HSDP replicas (one per trainer machine) all-reduce the gradients on the last micro-batch only; score
-      # centering's fused log-probs stay off
-      hsdp_all_reduce_on_last_micro_batch: true
     entropy_coeff: 0
     loss_agg_mode: token-mean  # every response token of the batch the same weight
     optim:
       lr: 1e-6
-    entropy_from_logits_with_chunking: true
-    entropy_checkpointing: true
     policy_loss:
       loss_mode: bypass_mode
-      rollout_correction:
-        bypass_mode: true
-        loss_type: reinforce
-        score_centering: true
+      rollout_correction:  # the driver's (algorithm.rollout_correction)
+        bypass_mode: ${algorithm.rollout_correction.bypass_mode}
+        loss_type: ${algorithm.rollout_correction.loss_type}
+        rollout_is: ${algorithm.rollout_correction.rollout_is}
+        rollout_is_threshold: ${algorithm.rollout_correction.rollout_is_threshold}
+        score_centering: ${algorithm.rollout_correction.score_centering}
   rollout:
     # top_p 1.0 = the full policy: below it the replica samples a truncated distribution while the trainer's log-probs
     # cover the whole vocabulary, so every negative-advantage token raises the logits of the never-sampled tail

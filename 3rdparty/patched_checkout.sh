@@ -64,28 +64,38 @@ build_checkout() {
 
 # What the checkout differs in from the upstream commit with the patches, in a few words; nothing when it is that.
 checkout_difference() {
+  local patches=("$PATCHES_DIR"/*.patch) patch_ids id_n
   # no checkout at all, or one of another history
   if ! git -C "$CHECKOUT_DIR" merge-base --is-ancestor "$UPSTREAM_COMMIT" HEAD 2> /dev/null; then
     echo "is not based on $SHORT_COMMIT"
-  elif [ "$(patch_ids_of_patches)" != "$(patch_ids_of_checkout)" ]; then
+    return
+  fi
+
+  patch_ids=$(patch_ids_of_patches)
+  id_n=$(grep -c . <<< "$patch_ids" || true)
+  # one id per patch file: a git that reads no patch would compare nothing with nothing
+  if [ "$id_n" -ne "${#patches[@]}" ]; then
+    echo "cannot be compared with the patches: git gave $id_n ids for ${#patches[@]} patches"
+  elif [ "$patch_ids" != "$(patch_ids_of_checkout)" ]; then
     echo "has other commits than the patches"
   elif [ -n "$(git -C "$CHECKOUT_DIR" status --porcelain)" ]; then
     echo "has uncommitted or untracked files"
   fi
 }
 
-# one id per patch file, of its diff alone: messages and dates do not count
+# one id per patch file, of its diff alone: messages and dates do not count. The ids are computed in the checkout's
+# repository: git stops in a caller's directory that names a missing one, as a copied worktree's .git file does
 patch_ids_of_patches() {
   local patch
   for patch in "$PATCHES_DIR"/*.patch; do
-    git patch-id --stable < "$patch" | cut -d ' ' -f 1
+    git -C "$CHECKOUT_DIR" patch-id --stable < "$patch" | cut -d ' ' -f 1
   done
 }
 
 patch_ids_of_checkout() {
   local commit
   for commit in $(git -C "$CHECKOUT_DIR" rev-list --reverse "$UPSTREAM_COMMIT..HEAD"); do
-    git -C "$CHECKOUT_DIR" show "$commit" | git patch-id --stable | cut -d ' ' -f 1
+    git -C "$CHECKOUT_DIR" show "$commit" | git -C "$CHECKOUT_DIR" patch-id --stable | cut -d ' ' -f 1
   done
 }
 

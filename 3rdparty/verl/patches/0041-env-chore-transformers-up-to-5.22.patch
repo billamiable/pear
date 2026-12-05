@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [env] chore: transformers up to 5.22
+
+vLLM requires transformers>=5.16.1,<5.26.0 (requirements/common.txt). verl caps transformers below 5.19, the window
+of its own 5.18.0 pin; the upper bound is raised to <5.23, so an environment at transformers 5.22, the version the
+training side is tested on, resolves. The lower bound and the exclusion of 5.6.0 stay. The uv extras of
+pyproject.toml, which pin transformers==5.18.0 for verl's own uv environments, and uv.lock are left as they are.
+---
+ requirements.txt | 2 +-
+ setup.py         | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/requirements.txt b/requirements.txt
+index c12933fecad6ec705c35079a337e7b6a52883290..9f4a74ff6ffc1299f5e03ecb0a29dc58a71a66e1 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -17,7 +17,7 @@ tensordict>=0.8.0,<=0.10.0,!=0.9.0
+ torchdata
+ # 5.6.0 ships a broken flash-attention path (crashes on s_aux=None for sink-less
+ # models like Qwen2/Llama); fixed in 5.6.1. See huggingface/transformers#45588.
+-transformers>=5.5.3,!=5.6.0,<5.19
++transformers>=5.5.3,!=5.6.0,<5.23
+ wandb
+ packaging>=20.0
+ uvicorn
+diff --git a/setup.py b/setup.py
+index dfa15b91c80525700c18eacf086f1c0d780d6907..ea7b58d82d5e2eeb42376e6f960629c6d3979d08 100644
+--- a/setup.py
++++ b/setup.py
+@@ -40,7 +40,7 @@ install_requires = [
+     "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
+     # 5.6.0 ships a broken flash-attention path (crashes on s_aux=None for
+     # sink-less models); fixed in 5.6.1. See huggingface/transformers#45588.
+-    "transformers>=5.5.3,!=5.6.0,<5.19",
++    "transformers>=5.5.3,!=5.6.0,<5.23",
+     "wandb",
+     "packaging>=20.0",
+     "tensorboard",

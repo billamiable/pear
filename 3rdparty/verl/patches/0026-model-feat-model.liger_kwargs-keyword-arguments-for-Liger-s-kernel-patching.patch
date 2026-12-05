@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [model] feat: model.liger_kwargs, keyword arguments for
+ Liger's kernel patching
+
+The FSDP engine passes model.liger_kwargs to Liger's _apply_liger_kernel_to_instance on top of its own
+fused_linear_cross_entropy=False and swiglu=True; rms_norm: false, for example, keeps the model's own RMSNorm.
+---
+ verl/trainer/config/_generated_ppo_megatron_trainer.yaml   | 2 ++
+ verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml | 2 ++
+ verl/trainer/config/_generated_ppo_trainer.yaml            | 2 ++
+ verl/trainer/config/_generated_ppo_veomni_trainer.yaml     | 2 ++
+ verl/trainer/config/model/hf_model.yaml                    | 3 +++
+ verl/workers/config/model.py                               | 1 +
+ verl/workers/engine/fsdp/transformer_impl.py               | 7 ++-----
+ 7 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/verl/trainer/config/_generated_ppo_megatron_trainer.yaml b/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
+index e96d809bb78aa65e28fb52bca8b066b4583b0020..48be3a6750e0cf6df81d5d784d734cd0c6ec6386 100644
+--- a/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
+@@ -464,6 +464,7 @@ actor_rollout_ref:
+     exclude_modules: null
+     lora_adapter_path: null
+     use_liger: false
++    liger_kwargs: {}
+     use_fused_kernels: false
+     fused_kernel_options:
+       impl_backend: torch
+@@ -738,6 +739,7 @@ critic:
+     exclude_modules: null
+     lora_adapter_path: null
+     use_liger: false
++    liger_kwargs: {}
+     use_fused_kernels: false
+     fused_kernel_options:
+       impl_backend: torch
+diff --git a/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml b/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
+index d8ebc5489e660d36ae60df59a93bf8a44b541545..03415554c87c8ae22bc0fab39c336685816360d5 100644
+--- a/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
+@@ -419,6 +419,7 @@ actor_rollout_ref:
+     exclude_modules: null
+     lora_adapter_path: null
+     use_liger: false
++    liger_kwargs: {}
+     use_fused_kernels: false
+     fused_kernel_options:
+       impl_backend: torch
+@@ -650,6 +651,7 @@ critic:
+     exclude_modules: null
+     lora_adapter_path: null
+     use_liger: false
++    liger_kwargs: {}
+     use_fused_kernels: false
+     fused_kernel_options:
+       impl_backend: torch
+diff --git a/verl/trainer/config/_generated_ppo_trainer.yaml b/verl/trainer/config/_generated_ppo_trainer.yaml
+index 23641f95bd4947ac42066e72490bd476b4391322..d728128b5b6b6546ead19516d58d8871ca14a3c1 100644
+--- a/verl/trainer/config/_generated_ppo_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_trainer.yaml
+@@ -440,6 +440,7 @@ actor_rollout_ref:
+     exclude_modules: null
+     lora_adapter_path: null
+     use_liger: false
++    liger_kwargs: {}
+     use_fused_kernels: false
+     fused_kernel_options:
+       impl_backend: torch
+@@ -689,6 +690,7 @@ critic:
+     exclude_modules: null
+     lora_adapter_path: null
+     use_liger: false
++    liger_kwargs: {}
+     use_fused_kernels: false
+     fused_kernel_options:
+       impl_backend: torch
+diff --git a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+index 52294869731f15aff39b62c228fd60f7e8dd2f6f..5013f14f39cb536a5da06651c918eb0511345053 100644
+--- a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+@@ -455,6 +455,7 @@ actor_rollout_ref:
+     exclude_modules: null
+     lora_adapter_path: null
+     use_liger: false
++    liger_kwargs: {}
+     use_fused_kernels: false
+     fused_kernel_options:
+       impl_backend: torch
+@@ -711,6 +712,7 @@ critic:
+     exclude_modules: null
+     lora_adapter_path: null
+     use_liger: false
++    liger_kwargs: {}
+     use_fused_kernels: false
+     fused_kernel_options:
+       impl_backend: torch
+diff --git a/verl/trainer/config/model/hf_model.yaml b/verl/trainer/config/model/hf_model.yaml
+index c8ca17343d919767dc0d237fb752fb9819cd1b34..24258be5c5d0bec32ca15feae301b3886d8ed647 100644
+--- a/verl/trainer/config/model/hf_model.yaml
++++ b/verl/trainer/config/model/hf_model.yaml
+@@ -62,6 +62,9 @@ lora_adapter_path: null
+ # whether to use liger. Only valid when we use hf model definition
+ use_liger: False
+ 
++# keyword arguments for liger's apply_liger_kernel_to_<model_type>, e.g. rms_norm: False keeps the model's own RMSNorm
++liger_kwargs: {}
++
+ # whether to use fused kernels.
+ use_fused_kernels: False
+ 
+diff --git a/verl/workers/config/model.py b/verl/workers/config/model.py
+index f7baab8b843798facaf6c9492a62bc4bd90201b2..5f7d517b0dd7fe1777a565bb807da57260f6f2ca 100644
+--- a/verl/workers/config/model.py
++++ b/verl/workers/config/model.py
+@@ -135,6 +135,7 @@ class HFModelConfig(BaseConfig):
+     # path to pre-trained LoRA adapter to load for continued training
+     lora_adapter_path: Optional[str] = None
+     use_liger: bool = False
++    liger_kwargs: dict = field(default_factory=dict)
+ 
+     use_fused_kernels: bool = False
+     fused_kernel_options: dict = field(default_factory=dict)
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 606a4812a8e57aae7903d7608bc6c8d88729a75b..b3ecf1e550e27f43eec821ebde431bb8709d05ed 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -325,11 +325,8 @@ class FSDPEngine(BaseEngine):
+             if use_liger:
+                 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+ 
+-                _apply_liger_kernel_to_instance(
+-                    model=module,
+-                    fused_linear_cross_entropy=False,
+-                    swiglu=True,
+-                )
++                liger_kwargs = {"fused_linear_cross_entropy": False, "swiglu": True, **self.model_config.liger_kwargs}
++                _apply_liger_kernel_to_instance(model=module, **liger_kwargs)
+ 
+             fused_kernel_options = self.model_config.fused_kernel_options
+             fused_kernels_backend = (

@@ -36,10 +36,10 @@ What the port takes and changes:
  create mode 100644 tests/v1/test_mp_connector_lookup_retry.py
 
 diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
-index e2ad48ce1c3c991471004730bd5ffe85fa6909f0..67cf5176130110a03b5a9c31671105ce233ba8cb 100644
+index 7f4df4a73b5df78a6580a41e79e87ad26f11fb9b..aba3d72342f1da336cfe35e34e773119e5f96c7b 100644
 --- a/lmcache/integration/vllm/lmcache_mp_connector.py
 +++ b/lmcache/integration/vllm/lmcache_mp_connector.py
-@@ -1555,18 +1555,24 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -1561,18 +1561,24 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                  tracker.lookup_started_at = time.monotonic()
              return None, True
  

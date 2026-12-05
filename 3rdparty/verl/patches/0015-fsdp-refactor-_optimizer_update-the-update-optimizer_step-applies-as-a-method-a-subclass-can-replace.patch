@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [fsdp] refactor: _optimizer_update, the update optimizer_step
+ applies, as a method a subclass can replace
+
+optimizer_step clips the gradients, skips a non-finite norm and then updates. The update moves into
+_optimizer_update unchanged, so that an engine subclass can run it another way (for example on optimizer
+states it keeps on the host) without restating the clipping and the checks around it.
+---
+ verl/workers/engine/fsdp/transformer_impl.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 57e1f4e289ffdc5d825723239e5d6b604d1a0574..f98d019519beb457993b03754ef48837ff9d4880 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -784,10 +784,14 @@ class FSDPEngine(BaseEngine):
+                 print(f"WARN: grad_norm is not finite: {grad_norm}")
+                 self.optimizer.zero_grad()
+             else:
+-                self.optimizer.step()
++                self._optimizer_update()
+ 
+         return grad_norm.item()
+ 
++    def _optimizer_update(self):
++        """Apply the optimizer's update to the clipped, finite gradients. A subclass may replace how it runs."""
++        self.optimizer.step()
++
+     def lr_scheduler_step(self):
+         """
+         Advance FSDP scheduler and return updated learning rate.

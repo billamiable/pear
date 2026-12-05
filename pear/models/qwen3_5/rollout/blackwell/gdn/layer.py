@@ -120,11 +120,6 @@ class BlackwellGDNAttention(RolloutGDNAttention):
             )
         self.replay_group = None
 
-    def get_kv_cache_spec(self, vllm_config):
-        # one state slot per request, from which a verify step replays the committed tokens of the request's last block,
-        # in place of vLLM's slot per draft token (with a drafter; without one there are none)
-        return dataclasses.replace(super().get_kv_cache_spec(vllm_config), num_speculative_blocks=0)
-
     @property
     def kv_cache(self):
         """The state pools vLLM bound to the layer (MambaBase.bind_kv_cache)."""
@@ -141,13 +136,13 @@ class BlackwellGDNAttention(RolloutGDNAttention):
         self.__dict__.pop("_pear_layer_constants", None)
 
     def forward_cuda(self, hidden_states):
-        # vLLM's fused path zero-fills the core output of every layer; GDNCore writes every row it computes (a
-        # piecewise-graph batch's padding rows are never read back), so it starts uninitialized
         if not GDNProjection.eligible(self, hidden_states):
             return super().forward_cuda(hidden_states)
 
         out = torch.ops.pear_rollout_blackwell.lt_mm(hidden_states, self.qkvzba_weight)
         mixed_qkvz, ba = out[:, : self.qkvz_out], out[:, self.qkvz_out :]
+        # the core output starts uninitialized, as in vLLM's fused path: GDNCore writes every row it computes (a
+        # piecewise-graph batch's padding rows are never read back)
         core_attn_out = torch.empty(
             (hidden_states.size(0), self.num_v_heads // self.tp_size, self.head_v_dim),
             dtype=hidden_states.dtype,

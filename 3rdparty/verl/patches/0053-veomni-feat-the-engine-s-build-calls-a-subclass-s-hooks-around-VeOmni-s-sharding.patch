@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [veomni] feat: the engine's build calls a subclass's hooks
+ around VeOmni's sharding
+
+_before_parallelize runs on the model VeOmni built, before build_parallelize_model shards it, and _after_parallelize
+on the sharded model, before the optimizer is built; _parallelize_basic_modules names the classes VeOmni shards as
+FSDP units (the model's _no_split_modules and the engine config's basic_modules, as before). In verl's engine the
+hooks do nothing.
+---
+ .../test_veomni_engine_build_hooks_on_cpu.py  | 97 +++++++++++++++++++
+ .../workers/engine/veomni/transformer_impl.py | 17 +++-
+ 2 files changed, 111 insertions(+), 3 deletions(-)
+ create mode 100644 tests/workers/test_veomni_engine_build_hooks_on_cpu.py
+
+diff --git a/tests/workers/test_veomni_engine_build_hooks_on_cpu.py b/tests/workers/test_veomni_engine_build_hooks_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..93b70a5c5005951672dcb65df386a32ff4e6e8a7
+--- /dev/null
++++ b/tests/workers/test_veomni_engine_build_hooks_on_cpu.py
+@@ -0,0 +1,97 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from types import SimpleNamespace
++
++import torch
++
++from verl.workers.engine.veomni import transformer_impl
++from verl.workers.engine.veomni.transformer_impl import VeOmniEngine
++
++
++class _HookedEngine(VeOmniEngine):
++    """A VeOmni engine whose subclass hooks record when they run, around fakes of VeOmni's build and sharding."""
++
++    def _before_parallelize(self, module):
++        self.events.append(("before",))
++
++    def _parallelize_basic_modules(self, module):
++        return [*super()._parallelize_basic_modules(module), "Tower"]
++
++    def _after_parallelize(self, module):
++        self.events.append(("after",))
++
++    def _warm_up_replicate_group(self, module):
++        self.events.append(("warm_up",))
++
++    def _maybe_apply_async_activation_offload(self, module):
++        pass
++
++    def _get_model_config_path(self):
++        return "/model"
++
++    def _build_optimizer(self, module):
++        self.events.append(("optimizer",))
++        return "optimizer"
++
++    def _build_lr_scheduler(self, optimizer):
++        return "lr_scheduler"
++
++
++def test_the_subclass_hooks_run_around_veomni_s_sharding(monkeypatch):
++    module = torch.nn.Linear(2, 2)
++    module._no_split_modules = ["Block"]
++    engine = object.__new__(_HookedEngine)
++    engine.events = []
++
++    def build_parallelize_model(model, **kwargs):
++        engine.events.append(("parallelize", sorted(kwargs["basic_modules"])))
++        return model
++
++    monkeypatch.setattr(transformer_impl, "_build_ops_implementation_config", lambda engine_config: None)
++    monkeypatch.setattr(transformer_impl, "build_foundation_model", lambda **kwargs: module)
++    monkeypatch.setattr(transformer_impl, "patch_veomni_forward_with_backends", lambda **kwargs: None)
++    monkeypatch.setattr(transformer_impl, "log_gpu_memory_usage", lambda *args, **kwargs: None)
++    monkeypatch.setattr(transformer_impl, "load_safetensors_index", lambda path: {})
++    monkeypatch.setattr(transformer_impl, "build_parallelize_model", build_parallelize_model)
++    engine.engine_config = SimpleNamespace(
++        mixed_precision=False,
++        attn_implementation="sdpa",
++        init_device="meta",
++        enable_full_shard=True,
++        low_precision_reduce_scatter_comm=False,
++        enable_fsdp_offload=False,
++        basic_modules=["Layer"],
++        enable_reentrant=False,
++        forward_prefetch=False,
++        broadcast_model_weights_from_rank0=False,
++        ep_sharded_stream_load=True,
++        freeze_ple_embeddings=False,
++        frozen_ple_dtype=None,
++        forward_only=False,
++    )
++    engine.model_config = SimpleNamespace(
++        local_path="/model", fused_kernel_options=None, use_fused_kernels=False, enable_gradient_checkpointing=True
++    )
++
++    engine._build_model_optimizer()
++
++    assert engine.events == [
++        ("before",),
++        ("parallelize", ["Block", "Layer", "Tower"]),
++        ("after",),
++        ("warm_up",),
++        ("optimizer",),
++    ]
++    assert (engine.module, engine.optimizer, engine.lr_scheduler) == (module, "optimizer", "lr_scheduler")
+diff --git a/verl/workers/engine/veomni/transformer_impl.py b/verl/workers/engine/veomni/transformer_impl.py
+index bf5f99e1888ffa82bf6123953a53b3166d824b83..f1aaf8a32a71565fb3aaf96f31bcdfd3e08cf02b 100644
+--- a/verl/workers/engine/veomni/transformer_impl.py
++++ b/verl/workers/engine/veomni/transformer_impl.py
+@@ -404,6 +404,7 @@ class VeOmniEngine(FSDPEngine):
+         log_gpu_memory_usage("After load base model", logger=logger)
+ 
+         self._maybe_apply_async_activation_offload(module)
++        self._before_parallelize(module)
+ 
+         # Applies parallel strategies to the model.
+         log_gpu_memory_usage("Before parallelize model", logger=logger)
+@@ -416,9 +417,7 @@ class VeOmniEngine(FSDPEngine):
+             low_precision_reduce_scatter_comm=self.engine_config.low_precision_reduce_scatter_comm,
+             enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
+             enable_fsdp_offload=self.engine_config.enable_fsdp_offload,
+-            basic_modules=list(
+-                set(getattr(module, "_no_split_modules", None) or []) | set(self.engine_config.basic_modules)
+-            ),
++            basic_modules=self._parallelize_basic_modules(module),
+             enable_reentrant=self.engine_config.enable_reentrant,
+             enable_forward_prefetch=self.engine_config.forward_prefetch,
+             broadcast_model_weights_from_rank0=self.engine_config.broadcast_model_weights_from_rank0,
+@@ -428,6 +427,8 @@ class VeOmniEngine(FSDPEngine):
+             frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
+         )
+         log_gpu_memory_usage("After parallelize model", logger=logger)
++
++        self._after_parallelize(module)
+         self._warm_up_replicate_group(module)
+ 
+         if not self.engine_config.forward_only:
+@@ -443,6 +444,16 @@ class VeOmniEngine(FSDPEngine):
+         self.optimizer = optimizer
+         self.lr_scheduler = lr_scheduler
+ 
++    def _before_parallelize(self, module):
++        """A subclass's changes to the model VeOmni built, before VeOmni shards it."""
++
++    def _parallelize_basic_modules(self, module) -> list[str]:
++        """The classes VeOmni shards as FSDP units: the model's own and the engine config's."""
++        return list(set(getattr(module, "_no_split_modules", None) or []) | set(self.engine_config.basic_modules))
++
++    def _after_parallelize(self, module):
++        """A subclass's changes to the model VeOmni sharded, before the optimizer is built."""
++
+     def _warm_up_replicate_group(self, module):
+         """All-reduce on an HSDP training engine's replicate group while the device memory is still free."""
+         state = parallel_state.get_parallel_state()

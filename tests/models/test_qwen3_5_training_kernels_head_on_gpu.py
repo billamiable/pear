@@ -85,19 +85,19 @@ def test_the_qwen3_5_fused_forward_returns_the_labels_and_the_head_apart():
     hidden = torch.randn(1, ROWS, HIDDEN, device="cuda").bfloat16()
     weight = torch.randn(VOCAB, HIDDEN, device="cuda").bfloat16()
     labels = torch.randint(0, VOCAB, (1, ROWS), device="cuda")
-    head_ids = torch.randint(0, VOCAB, (1, ROWS, IDS), device="cuda")
+    topk_labels = torch.randint(0, VOCAB, (1, ROWS, IDS), device="cuda")
     head = torch.nn.Linear(HIDDEN, VOCAB, bias=False, device="cuda", dtype=torch.bfloat16)
     head.weight.data.copy_(weight)
     Fp32Head.install(head)
     model = SimpleNamespace(model=lambda input_ids, **kwargs: BaseModelOutput(last_hidden_state=hidden), lm_head=head)
 
-    output = ForwardWithTorchBackend.forward(model, input_ids=labels, shift_labels=labels, head_ids=head_ids)
+    output = ForwardWithTorchBackend.forward(model, input_ids=labels, shift_labels=labels, topk_labels=topk_labels)
 
     # the labels' log-probs are gathered over the SP group, which needs them contiguous
     assert output.log_probs.shape == labels.shape and output.log_probs.is_contiguous()
-    expected, _ = Fp32HeadLogProbs.apply(hidden[0], weight, torch.cat([labels[0, :, None], head_ids[0]], -1), 1.0)
+    expected, _ = Fp32HeadLogProbs.apply(hidden[0], weight, torch.cat([labels[0, :, None], topk_labels[0]], -1), 1.0)
     torch.testing.assert_close(output.log_probs[0], expected[:, 0])
-    torch.testing.assert_close(output.head_log_probs[0], expected[:, 1:])
+    torch.testing.assert_close(output.topk_log_probs[0], expected[:, 1:])
 
 
 def two_rank_head_gradient(rank: int, rendezvous: str) -> None:

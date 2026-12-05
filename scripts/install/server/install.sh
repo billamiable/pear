@@ -18,7 +18,7 @@ create_environment "$SERVER_ENV" "$SERVER_PYTHON_VERSION"
 # in one resolution: the extra server of pyproject.toml at this environment's pins, with their hashes, and at its
 # overrides; torch's CUDA 13 build; FlashInfer's precompiled kernels from FlashInfer's own index
 uv pip install --python "$PYTHON" --constraint "$INSTALL_DIR/server/constraints.txt" \
-  --override "$INSTALL_DIR/server/overrides.txt" --torch-backend="$CUDA_TAG" \
+  --override "$INSTALL_DIR/server/overrides.txt" --torch-backend="$SERVER_CUDA_TAG" \
   --find-links "$FLASHINFER_CUBIN_WHEELS_URL" -r "$ROOT/pyproject.toml" --extra server
 # where the environment's CUDA wheels put the toolkit, among the packages of its Python
 CUDA_TOOLKIT=$("$PYTHON" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")/nvidia/cu13

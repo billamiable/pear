@@ -25,19 +25,24 @@ tests/v1/test_mp_store_current_block_table.py runs the sequence on vLLM's own Bl
 three speculative blocks) and FullAttentionManager: the STORE reads the null block for the freed state, the other
 request's speculative block keeps a single reference, and vLLM relocates it. The scheduler output of
 tests/v1/test_mp_connector_unfull_chunk.py carries a KVConnectorBlockState with the trackers' table.
+
+On v0.5.9 with vLLM main, the test's engine builds its managers from KV cache groups
+(vllm-project/vllm#61452): Mamba prefix caching, vLLM's former align mode since vllm-project/vllm#63830, and
+the speculative blocks are MambaManager.Params. Its hand-built connector carries a vLLM config without a
+transfer config, which the step reads since #6437.
 ---
  .../integration/vllm/lmcache_mp_connector.py  |  10 +-
  .../integration/vllm/lmcache_mp_metadata.py   |  32 ++-
  tests/v1/test_mp_connector_unfull_chunk.py    |  13 +-
- tests/v1/test_mp_store_current_block_table.py | 219 ++++++++++++++++++
- 4 files changed, 268 insertions(+), 6 deletions(-)
+ tests/v1/test_mp_store_current_block_table.py | 226 ++++++++++++++++++
+ 4 files changed, 275 insertions(+), 6 deletions(-)
  create mode 100644 tests/v1/test_mp_store_current_block_table.py
 
 diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
-index 67cf5176130110a03b5a9c31671105ce233ba8cb..776f6f6bb3d84aec705a95acc686da31c0f5750a 100644
+index aba3d72342f1da336cfe35e34e773119e5f96c7b..56f463912100a8d5fa6c55de712cd04bda8638a2 100644
 --- a/lmcache/integration/vllm/lmcache_mp_connector.py
 +++ b/lmcache/integration/vllm/lmcache_mp_connector.py
-@@ -2053,6 +2053,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -2066,6 +2066,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
          metadata: LMCacheMPConnectorMetadata,
      ) -> None:
          lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
@@ -46,7 +51,7 @@ index 67cf5176130110a03b5a9c31671105ce233ba8cb..776f6f6bb3d84aec705a95acc686da31
  
          for new_request in scheduler_output.scheduled_new_reqs:
              request_tracker = self._get_request_tracker(new_request.req_id)
-@@ -2071,6 +2073,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -2093,6 +2095,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                  lmcache_tokens_per_chunk,
                  self._group_tokens_per_block,
                  save_decode_cache=self._save_decode_cache,
@@ -54,7 +59,7 @@ index 67cf5176130110a03b5a9c31671105ce233ba8cb..776f6f6bb3d84aec705a95acc686da31
              )
              if r_meta is not None:
                  # In lazy_offload mode, add to pending queue instead of immediate store
-@@ -2090,6 +2093,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -2112,6 +2115,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
          metadata: LMCacheMPConnectorMetadata,
      ) -> None:
          lmcache_tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
@@ -63,7 +68,7 @@ index 67cf5176130110a03b5a9c31671105ce233ba8cb..776f6f6bb3d84aec705a95acc686da31
  
          cached_reqs = scheduler_output.scheduled_cached_reqs
          # vLLM MRV2 readmits resumed requests as full new requests.
-@@ -2120,6 +2125,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -2151,6 +2156,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                  lmcache_tokens_per_chunk,
                  self._group_tokens_per_block,
                  save_decode_cache=self._save_decode_cache,
@@ -71,7 +76,7 @@ index 67cf5176130110a03b5a9c31671105ce233ba8cb..776f6f6bb3d84aec705a95acc686da31
              )
  
              if r_meta is not None:
-@@ -2319,8 +2325,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -2357,8 +2363,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
          """
          boundary_state_blocks: dict[int, dict[int, int]] = {}
          pool = self._gpu_block_pool
@@ -82,7 +87,7 @@ index 67cf5176130110a03b5a9c31671105ce233ba8cb..776f6f6bb3d84aec705a95acc686da31
              # Without the pool a boundary-state block cannot be pinned.
              if block_state is None or pool is None:
                  return
-@@ -2338,6 +2345,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -2376,6 +2383,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
              self._unfull_chunk_grid,
              boundary_state_blocks,
              self._boundary_state_groups,
@@ -91,18 +96,18 @@ index 67cf5176130110a03b5a9c31671105ce233ba8cb..776f6f6bb3d84aec705a95acc686da31
              self._add_store_metadata(metadata, r_meta)
              tracker.store_scheduled = True
 diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integration/vllm/lmcache_mp_metadata.py
-index 1c3f91026976ed9fd7c6c816219f22ba9fb316f0..cff01230d59a6661e1fb4972e4839191d4960487 100644
+index c5a13cdd77b337bbc47b7f9ea10cf0f1aa8a40ff..81e480b670165b8b08e41088acde9f1c987debd8 100644
 --- a/lmcache/integration/vllm/lmcache_mp_metadata.py
 +++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
-@@ -31,6 +31,7 @@ from lmcache.v1.common.token_codec import (
+@@ -40,6 +40,7 @@ from lmcache.v1.common.token_codec import (
  
  if TYPE_CHECKING:
      # Third Party
 +    from vllm.v1.core.sched.output import KVConnectorBlockState
      from vllm.v1.request import Request
  
- 
-@@ -242,6 +243,24 @@ class LMCacheMPRequestTracker:
+     # First Party
+@@ -266,6 +267,24 @@ class LMCacheMPRequestTracker:
              for engine_group_idx, blocks in self.allocated_block_ids.items()
          }
  
@@ -124,10 +129,10 @@ index 1c3f91026976ed9fd7c6c816219f22ba9fb316f0..cff01230d59a6661e1fb4972e4839191
 +            )
 +        return dict(enumerate(block_ids))
 +
-     def get_token_ids(self) -> list[int]:
-         """Return the token ids to use for LMCache key derivation."""
-         if not self.mm_adjusted_prompt_ids:
-@@ -328,6 +347,7 @@ class LMCacheMPRequestMetadata:
+     def get_token_ids(self, start: int, end: int) -> list[int]:
+         """Return token IDs used for LMCache key derivation.
+ 
+@@ -355,6 +374,7 @@ class LMCacheMPRequestMetadata:
          group_tokens_per_block: list[int],
          *,
          save_decode_cache: bool = False,
@@ -135,7 +140,7 @@ index 1c3f91026976ed9fd7c6c816219f22ba9fb316f0..cff01230d59a6661e1fb4972e4839191
      ) -> "LMCacheMPRequestMetadata | None":
          """
          Generate the store metadata for the current request tracker.
-@@ -343,6 +363,9 @@ class LMCacheMPRequestMetadata:
+@@ -370,6 +390,9 @@ class LMCacheMPRequestMetadata:
              save_decode_cache: Whether to store chunks containing generated
                  tokens. Defaults to storing only complete chunks within the
                  initial prompt, including when decode fills its partial tail.
@@ -145,7 +150,7 @@ index 1c3f91026976ed9fd7c6c816219f22ba9fb316f0..cff01230d59a6661e1fb4972e4839191
  
          Returns:
              Metadata for newly storable chunks, or None when no complete
-@@ -408,7 +431,7 @@ class LMCacheMPRequestMetadata:
+@@ -435,7 +458,7 @@ class LMCacheMPRequestMetadata:
              start_token_idx = tracker.num_stored_tokens
              end_token_idx = start_token_idx + num_chunks * lmcache_tokens_per_chunk
              block_ids = slice_block_ids_per_group(
@@ -154,7 +159,7 @@ index 1c3f91026976ed9fd7c6c816219f22ba9fb316f0..cff01230d59a6661e1fb4972e4839191
                  group_tokens_per_block,
                  start_token_idx,
                  end_token_idx,
-@@ -443,6 +466,8 @@ class LMCacheMPRequestMetadata:
+@@ -470,6 +493,8 @@ class LMCacheMPRequestMetadata:
          tail_grid_tokens: int,
          boundary_state_blocks: Mapping[int, Mapping[int, int]],
          boundary_state_groups: Collection[int],
@@ -163,7 +168,7 @@ index 1c3f91026976ed9fd7c6c816219f22ba9fb316f0..cff01230d59a6661e1fb4972e4839191
      ) -> list[tuple["LMCacheMPRequestMetadata", list[int]]]:
          """Generate store metadata for the prompt's newly storable unfull chunks.
  
-@@ -480,6 +505,9 @@ class LMCacheMPRequestMetadata:
+@@ -507,6 +532,9 @@ class LMCacheMPRequestMetadata:
                  ``{boundary token: {engine group: block id}}``.
              boundary_state_groups: Engine groups whose state at a grid
                  boundary must come from ``boundary_state_blocks``.
@@ -173,7 +178,7 @@ index 1c3f91026976ed9fd7c6c816219f22ba9fb316f0..cff01230d59a6661e1fb4972e4839191
  
          Returns:
              One ``(metadata, boundary-state block IDs it reads)`` pair per newly
-@@ -531,7 +559,7 @@ class LMCacheMPRequestMetadata:
+@@ -558,7 +586,7 @@ class LMCacheMPRequestMetadata:
              ):
                  continue
              block_ids = slice_block_ids_per_group(
@@ -183,7 +188,7 @@ index 1c3f91026976ed9fd7c6c816219f22ba9fb316f0..cff01230d59a6661e1fb4972e4839191
                  chunk_start,
                  boundary,
 diff --git a/tests/v1/test_mp_connector_unfull_chunk.py b/tests/v1/test_mp_connector_unfull_chunk.py
-index 10839b8eb2f512aa2f8cc7f3bab7e42aa861ad16..4a7cb59a9fb0a5e6d4a5c174bb4b2a8e5223fa17 100644
+index c881c4387beb1db703f3e0c6c35ef648a0e4a97e..5f4bc3bf2409c4945793cdd36690b791a6a9aaa5 100644
 --- a/tests/v1/test_mp_connector_unfull_chunk.py
 +++ b/tests/v1/test_mp_connector_unfull_chunk.py
 @@ -11,6 +11,7 @@ import pytest
@@ -194,7 +199,7 @@ index 10839b8eb2f512aa2f8cc7f3bab7e42aa861ad16..4a7cb59a9fb0a5e6d4a5c174bb4b2a8e
  from vllm.v1.request import RequestStatus  # noqa: E402
  from vllm.v1.utils import ConstantList  # noqa: E402
  
-@@ -280,12 +281,18 @@ def _pool() -> MagicMock:
+@@ -432,12 +433,18 @@ def _pool() -> MagicMock:
  
  
  def _boundary_state_offload() -> SimpleNamespace:
@@ -218,10 +223,10 @@ index 10839b8eb2f512aa2f8cc7f3bab7e42aa861ad16..4a7cb59a9fb0a5e6d4a5c174bb4b2a8e
  
 diff --git a/tests/v1/test_mp_store_current_block_table.py b/tests/v1/test_mp_store_current_block_table.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3bb47bd09aa87f7841f98442a43824ce24231872
+index 0000000000000000000000000000000000000000..0269b0218daf46feb55ae471acfdd516033ed8f9
 --- /dev/null
 +++ b/tests/v1/test_mp_store_current_block_table.py
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,226 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# Standard
 +from types import SimpleNamespace
@@ -238,7 +243,11 @@ index 0000000000000000000000000000000000000000..3bb47bd09aa87f7841f98442a43824ce
 +    FullAttentionManager,
 +    MambaManager,
 +)
-+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec  # noqa: E402
++from vllm.v1.kv_cache_interface import (  # noqa: E402
++    AttentionSpec,
++    KVCacheGroup,
++    MambaSpec,
++)
 +from vllm.v1.utils import ConstantList  # noqa: E402
 +import torch  # noqa: E402
 +
@@ -273,26 +282,27 @@ index 0000000000000000000000000000000000000000..3bb47bd09aa87f7841f98442a43824ce
 +        self.pool = BlockPool(
 +            num_gpu_blocks=NUM_GPU_BLOCKS, enable_caching=True, hash_block_size=BLOCK
 +        )
-+        mamba_spec = MambaSpec(
-+            block_size=BLOCK,
-+            shapes=((1, 1),),
-+            dtypes=(torch.float32,),
-+            mamba_cache_mode="align",
++        # align mode: the Mamba layer with prefix caching
++        mamba_layer = MambaManager.layer_config(
++            MambaSpec(block_size=BLOCK, shapes=((1, 1),), dtypes=(torch.float32,)),
++            enable_prefix_caching=True,
 +            num_speculative_blocks=NUM_SPECULATIVE_BLOCKS,
 +        )
-+        attention_spec = FullAttentionSpec(
-+            block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32
++        attention_layer = FullAttentionManager.layer_config(
++            AttentionSpec(
++                block_size=BLOCK, num_kv_heads=1, head_size=1, dtype=torch.float32
++            )
 +        )
 +        self.managers = (
 +            MambaManager(
-+                mamba_spec,
++                KVCacheGroup.from_layers({"mamba": mamba_layer}),
 +                block_pool=self.pool,
 +                enable_caching=True,
 +                kv_cache_group_id=MAMBA,
 +                scheduler_block_size=BLOCK,
 +            ),
 +            FullAttentionManager(
-+                attention_spec,
++                KVCacheGroup.from_layers({"attention": attention_layer}),
 +                block_pool=self.pool,
 +                enable_caching=True,
 +                kv_cache_group_id=ATTENTION,
@@ -419,6 +429,8 @@ index 0000000000000000000000000000000000000000..3bb47bd09aa87f7841f98442a43824ce
 +    connector._gpu_block_pool = pool
 +    connector._next_store_op_id = 0
 +    connector._pinned_store_operations = {}
++    # without a transfer config, the step's transfer_intermediate_tensors is False
++    connector._vllm_config = SimpleNamespace(kv_transfer_config=None)
 +    return connector
 +
 +

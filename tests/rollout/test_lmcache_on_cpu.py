@@ -64,6 +64,8 @@ NUMACTL = '#!/bin/sh\nexec "$SIDECAR_PYTHON" "$SIDECAR_PROGRAM" "$@"\n'
 # numastat on the tests' path: a process of 1000 MB, all of it on the first of two NUMA nodes
 NUMASTAT = "#!/bin/sh\necho 'Total 1000.00 0.00 1000.00'\n"
 GPUS = "2,3"  # the replica's GPUs, the second group of two on its machine
+FIRST_GPUS = "0,1"  # the first group of two: the sidecar's preferred port is the base port
+TIER_GB = 1  # a sidecar's tier where only its port counts
 ROOMY_NODE_MB = 1 << 20  # a NUMA node with room for the tier and its headroom
 END_TIMEOUT_S = 10.0  # for a killed stand-in to end
 POLL_S = 0.05  # between two looks at the stand-in
@@ -147,9 +149,14 @@ class Replica:
     def server(cls, stand_in: StandIn, enable: bool = True, enable_sleep_mode: bool = False) -> PearVLLMServer:
         server = object.__new__(PearVLLMServer)
         lmcache_config = {"enable": enable, "log_dir": str(stand_in.log_dir), "l1_size_gb": 1}
-        # no drafter: the rollout config's mtp is null without one
+        # no drafter: the rollout config's mtp is null without one; the KV invalidation is verl's default, under which
+        # vLLM's prefix-cache reset also asks the connector's store to clear
         server.config = SimpleNamespace(
-            custom={"lmcache": lmcache_config}, enable_sleep_mode=enable_sleep_mode, fp32_modules=[], mtp=None
+            custom={"lmcache": lmcache_config},
+            enable_sleep_mode=enable_sleep_mode,
+            fp32_modules=[],
+            mtp=None,
+            external_kv_cache_invalidation="reset",
         )
         server.replica_rank, server.node_rank = cls.RANK, 0
 
@@ -222,6 +229,7 @@ def test_a_replica_starts_its_sidecar_and_names_it_to_vllm(stand_in, logged_line
         *("--host", "127.0.0.1"),
         *("--port", port),
         *("--http-port", http_port),
+        *("--transport", "grpc"),
         "--separate-object-groups",
         *("--l1-size-gb", "1"),
         *("--eviction-policy", "LRU"),
@@ -241,7 +249,7 @@ def test_a_replica_starts_its_sidecar_and_names_it_to_vllm(stand_in, logged_line
             "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
-                "lmcache.mp.host": "tcp://127.0.0.1",
+                "lmcache.mp.host": "grpc://127.0.0.1",
                 "lmcache.mp.port": int(port),
                 "lmcache.mp.save_decode_cache": True,
                 "lmcache.mp.use_vmm_api": False,
@@ -374,3 +382,28 @@ def test_a_numa_node_without_room_for_the_tier_starts_no_sidecar(stand_in, monke
         Replica.server(stand_in)._preprocess_engine_kwargs({})
 
     assert not stand_in.record_path.exists()
+
+
+def test_a_port_whose_fd_channel_socket_another_user_left_is_skipped(tmp_path, monkeypatch):
+    # the preferred port's fd channel socket, left behind by another user's server that died
+    preferred_port = free_port(0)
+    stale_socket_path = tmp_path / f"lmcache_fd_{preferred_port}.sock"
+    stale_socket_path.touch()
+    monkeypatch.setattr(LMCacheSidecar, "FD_CHANNEL_SOCKET", str(tmp_path / "lmcache_fd_{port}.sock"))
+    monkeypatch.setattr(lmcache.os, "getuid", lambda: stale_socket_path.stat().st_uid + 1)
+    monkeypatch.setattr(LMCacheSidecar, "BASE_PORT", preferred_port)
+
+    port = LMCacheSidecar(FIRST_GPUS, TIER_GB, tmp_path / "sidecar.log").port
+
+    assert port != preferred_port
+    assert not (tmp_path / f"lmcache_fd_{port}.sock").exists()
+
+
+def test_a_port_whose_fd_channel_socket_this_user_left_is_kept(tmp_path, monkeypatch):
+    # the server removes a socket of its own user's that nobody serves when it starts
+    preferred_port = free_port(0)
+    (tmp_path / f"lmcache_fd_{preferred_port}.sock").touch()
+    monkeypatch.setattr(LMCacheSidecar, "FD_CHANNEL_SOCKET", str(tmp_path / "lmcache_fd_{port}.sock"))
+    monkeypatch.setattr(LMCacheSidecar, "BASE_PORT", preferred_port)
+
+    assert LMCacheSidecar(FIRST_GPUS, TIER_GB, tmp_path / "sidecar.log").port == preferred_port

@@ -80,7 +80,7 @@ main()
 @pytest.fixture(scope="module")
 def gpu_backend():
     """The GPU backend Qwen3_5TrainingKernels.install_gpu_backend selects for the GPU, with its process-wide patches."""
-    # the patches stay for the rest of the session: those of cuDNN's and FLA's delta rule modules and of transformers'
+    # the patches stay for the rest of the session: those of cuDNN's and FLA's delta rule modules and of VeOmni's
     # vision attention, which no later GPU file uses in this process, and Blackwell's cuBLAS variable, which the later
     # files' processes inherit: every check of an fp32 GEMM there has a tolerance both of cuBLAS's fp32 GEMMs meet
     gpu_backend = Qwen3_5TrainingKernels.select_gpu_backend(get_device_capability())
@@ -522,7 +522,9 @@ def test_the_summaries_of_a_padded_span_match_its_own_to_rounding_and_reuse_the_
             plan_name=None,
             **BlackwellDeltaRule.GDN_FLAGS,
         )
-        return (*forward, *backward)
+        # the outputs BlackwellDeltaRule reads: the summary state and transition, the summary gradient and transposed
+        # transition
+        return (*forward[:2], *backward[:2])
 
     # a span inside the first bucket and one past it
     for s, e in ((LENGTHS[0], 2 * LENGTHS[0]), (3, 3 + BlackwellDeltaRule.SUMMARY_SPAN_BUCKET + LENGTHS[2])):

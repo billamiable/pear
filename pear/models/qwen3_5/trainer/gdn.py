@@ -3,7 +3,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet, apply_mask_to_padding_states
+from transformers.models.qwen3_5.modeling_qwen3_5 import apply_mask_to_padding_states
 
 from pear.models.qwen3_5.gdn_constants import L2_NORM_EPS
 from pear.models.qwen3_5.trainer.operands import (
@@ -531,20 +531,21 @@ class GatedDeltaNet:
 
     @staticmethod
     def install(model, gpu_backend) -> None:
-        """Patch the mixers' forward and their projections; each mixer holds the GPU backend."""
-        Qwen3_5GatedDeltaNet.forward = GatedDeltaNet.forward
+        """Patch the mixers' forward (of HF's or VeOmni's class) and their projections; each mixer holds the GPU
+        backend."""
+        layers = model.model.language_model.layers
+        mixers = [layer.linear_attn for layer in layers if layer.block_type == "linear_attention"]
+        type(mixers[0]).forward = GatedDeltaNet.forward
 
-        for layer in model.model.language_model.layers:
-            if layer.block_type == "linear_attention":
-                mixer = layer.linear_attn
-                mixer.gpu_backend = gpu_backend
+        for mixer in mixers:
+            mixer.gpu_backend = gpu_backend
 
-                # fp32 outputs: the front-end, the gated norm and the gates round them once; the output projection's
-                # joins the fp32 residual stream
-                projections = (mixer.in_proj_qkv, mixer.in_proj_z, mixer.in_proj_a, mixer.in_proj_b, mixer.out_proj)
+            # fp32 outputs: the front-end, the gated norm and the gates round them once; the output projection's joins
+            # the fp32 residual stream
+            projections = (mixer.in_proj_qkv, mixer.in_proj_z, mixer.in_proj_a, mixer.in_proj_b, mixer.out_proj)
 
-                for projection in projections:
-                    Fp32OutputLinear.install(projection)
+            for projection in projections:
+                Fp32OutputLinear.install(projection)
 
     @staticmethod
     def forward(self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None, cu_seqlens_cpu=None):

@@ -1,10 +1,23 @@
 import itertools
+import os
 
 import pytest
 import torch
 import torch.distributed as dist
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
+from veomni.arguments import AcceleratorConfig
+from veomni.distributed import parallel_state
+from veomni.models.auto import build_foundation_model
 
+from pear.models.qwen3_5.trainer.operands import Fp16Operands
+from pear.models.qwen3_5.trainer.training_kernels import Qwen3_5TrainingKernels
+from pear.trainer.engine import PearVeOmniEngine
+from verl.models.transformers.attention_retention import retain_attention_in_checkpoints
 from verl.utils.device import get_device_capability
+from verl.utils.fsdp_utils import _autocast_disabled
+from verl.utils.ulysses import set_ulysses_sequence_parallel_group
+from verl.workers.config import VeOmniEngineConfig
+from verl.workers.engine.veomni.transformer_impl import _build_ops_implementation_config
 
 pytestmark = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Ulysses over two GPUs")
 
@@ -33,18 +46,11 @@ def gathered(tensor):
 
 
 def tiny_model(gpu_backend):
-    """A Qwen3.5 of a Gated DeltaNet layer and a full attention layer, built as the PEAR engine builds the actor: verl's
-    patches and checkpointing, then the family's training kernels with the GPU's backend, the parameters in the dtypes
-    FSDP2 gathers them in."""
-    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
-
-    from pear.models.qwen3_5.trainer.training_kernels import Qwen3_5TrainingKernels
-    from verl.models.transformers.attention_retention import retain_attention_in_checkpoints
-    from verl.models.transformers.monkey_patch import apply_monkey_patch
-    from verl.utils.fsdp_utils import _autocast_disabled
-
+    """A Qwen3.5 of a Gated DeltaNet layer and a full attention layer, built as the PEAR engine builds the actor:
+    VeOmni's model code on verl's ops (PearVeOmniEngine._build_veomni_module), HF's gradient checkpointing, then the
+    family's training kernels with the GPU's backend, the parameters in the dtypes FSDP2 gathers them in."""
     config = Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],  # as a checkpoint's config names it, for VeOmni's registry
         text_config={
             "hidden_size": TEXT_HIDDEN,
             "intermediate_size": 1024,
@@ -64,10 +70,17 @@ def tiny_model(gpu_backend):
             "out_hidden_size": TEXT_HIDDEN,
         },
     )
-    # the GPU backend's attention for the language model, SDPA for the fp32 vision tower (verl's FSDP2 wrap sets it)
-    config._attn_implementation = {"text_config": gpu_backend.attention_cls.implementation, "vision_config": "sdpa"}
+    # the GPU backend's attention, as the recipes set it; the kernels run it under their own sequence parallelism
+    config._attn_implementation = gpu_backend.attention_cls.implementation
     torch.manual_seed(0)
-    model = Qwen3_5ForConditionalGeneration(config)
+    model = build_foundation_model(
+        config_path=config,
+        torch_dtype="float32",
+        attn_implementation=config.get_text_config()._attn_implementation,
+        ops_implementation=_build_ops_implementation_config(VeOmniEngineConfig()),
+    )
+    # the fp32 vision tower's attention, as the engine sets its fp32 modules'
+    model.model.visual.config._attn_implementation = PearVeOmniEngine.FP32_ATTENTION
 
     # unit-gain weights: every mixer moves the residual stream
     text_model = model.model.language_model
@@ -78,15 +91,12 @@ def tiny_model(gpu_backend):
                 module.weight.normal_(0, module.in_features**-0.5)
         model.lm_head.weight.normal_(0, LOGIT_SCALE * TEXT_HIDDEN**-0.5)
 
-    apply_monkey_patch(
-        model, ulysses_sp_size=SP, use_remove_padding=True, use_fused_kernels=True, fused_kernels_backend="torch"
-    )
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if gpu_backend.recompute_is_fp16:  # the recipes retain the attention where the recompute runs the fp16 forward
         retain_attention_in_checkpoints(model)
 
     Qwen3_5TrainingKernels.install(model, fp32_residual=True, use_fused_kernels=True, fused_kernels_backend="torch")
-    Qwen3_5TrainingKernels.check_model(model, True, True, "torch")
+    Qwen3_5TrainingKernels.check_model(True, True, "torch")
     Qwen3_5TrainingKernels.install_gpu_backend(model)
     Qwen3_5TrainingKernels.install_checkpointing(model)
 
@@ -94,15 +104,13 @@ def tiny_model(gpu_backend):
     text_model.bfloat16()
     model.lm_head.bfloat16()
     model.model.visual.forward = _autocast_disabled(model.model.visual.forward)
-    torch.backends.cuda.matmul.allow_tf32 = True  # mixed_precision.fp32_modules_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True  # the engine config's fp32_modules_tf32
     torch.backends.cudnn.allow_tf32 = True
     return model
 
 
 def forward(model, input_ids, cu_seqlens, shift_labels, with_hidden_states):
     """The fused forward as verl's engine calls it on packed rows: (label log-probs, entropy, final hidden states)."""
-    from pear.models.qwen3_5.trainer.operands import Fp16Operands
-
     positions = torch.cat([torch.arange(n, device="cuda") for n in cu_seqlens.diff().tolist()])
     Fp16Operands.reset()
     with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -123,11 +131,17 @@ def forward(model, input_ids, cu_seqlens, shift_labels, with_hidden_states):
     return output.log_probs, output.entropy, output.hidden_states[-1] if with_hidden_states else None
 
 
+def sequence_parallel(ulysses_size: int) -> None:
+    """The two ranks set up as the VeOmni engine sets them up for an Ulysses size (1: data parallel alone): VeOmni's
+    parallel state, which its attention reads, and verl's Ulysses group, which the training kernels read."""
+    parallel_state.clear_parallel_state()
+    state = parallel_state.init_parallel_state_from_config(AcceleratorConfig(ulysses_size=ulysses_size), name=None)
+    set_ulysses_sequence_parallel_group(state.ulysses_group)
+
+
 def layout_checks(rank: int, model) -> None:
     """The batch's sequences one at a time, packed, and packed under Ulysses: the same log-probs, entropies and final
     hidden states (the log-probs pass, without autograd), and with autograd the same parameter gradients."""
-    from verl.utils.ulysses import set_ulysses_sequence_parallel_group
-
     sequences = [torch.randint(VOCAB, (1, n), generator=torch.Generator().manual_seed(n)).cuda() for n in LENGTHS]
     input_ids = torch.cat(sequences, dim=1)
     labels = torch.cat([sequence.roll(-1, dims=1) for sequence in sequences], dim=1)  # each sequence's own next tokens
@@ -137,13 +151,13 @@ def layout_checks(rank: int, model) -> None:
 
     model.eval()
     with torch.no_grad():
-        set_ulysses_sequence_parallel_group(None)
+        sequence_parallel(1)
         one_at_a_time = [
             forward(model, sequence, cu.new_tensor([0, sequence.shape[1]]), sequence.roll(-1, dims=1), True)
             for sequence in sequences
         ]
         packed = forward(model, input_ids, cu, labels, True)
-        set_ulysses_sequence_parallel_group(dist.group.WORLD)
+        sequence_parallel(SP)
         split = [gathered(output) for output in forward(model, input_ids, cu, labels[:, local], True)]
 
     expected = [torch.cat(outputs, dim=1) for outputs in zip(*one_at_a_time, strict=True)]
@@ -172,9 +186,9 @@ def layout_checks(rank: int, model) -> None:
         (log_probs * weights).sum().backward()
         return log_probs.detach(), [parameter.grad.clone() for parameter in parameters]
 
-    set_ulysses_sequence_parallel_group(None)
+    sequence_parallel(1)
     packed_log_probs, packed_grads = update(labels, token_weights)
-    set_ulysses_sequence_parallel_group(dist.group.WORLD)
+    sequence_parallel(SP)
     split_log_probs, split_grads = update(labels[:, local], token_weights[:, local])
 
     assert rel_err(gathered(split_log_probs), packed_log_probs) < LAYOUT_TOLERANCE
@@ -184,12 +198,12 @@ def layout_checks(rank: int, model) -> None:
 
 
 def two_rank_checks(rank: int, rendezvous: str) -> None:
-    from pear.models.qwen3_5.trainer.training_kernels import Qwen3_5TrainingKernels
-
     torch.cuda.set_device(rank)
+    os.environ["WORLD_SIZE"] = str(SP)  # torchrun's, from which VeOmni's parallel state derives its sizes
     dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=SP)
     try:
         gpu_backend = Qwen3_5TrainingKernels.select_gpu_backend(get_device_capability())
+        sequence_parallel(1)  # VeOmni's model build reads its parallel state, as the engine's runs after its own
         layout_checks(rank, tiny_model(gpu_backend))
     finally:
         dist.destroy_process_group()

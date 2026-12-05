@@ -6,10 +6,13 @@ Subject: [PATCH] [trainer] refactor: PPOTrainer._prompt_tags, the tags a
 
 The list _submit_batch_to_rollout built inline, as a method: a subclass adds what its replay buffer reads from a
 prompt's tag. Nothing changes by default.
+The custom-dataloader test, which compiles the PPOTrainer methods it runs from the source, compiles
+_prompt_tags too.
 ---
  tests/trainer/ppo/v1/test_reissue_inflight_on_cpu.py | 1 +
+ tests/utils/dataset/test_custom_dataloader_on_cpu.py | 1 +
  verl/trainer/ppo/v1/trainer_base.py                  | 6 +++++-
- 2 files changed, 6 insertions(+), 1 deletion(-)
+ 3 files changed, 7 insertions(+), 1 deletion(-)
 
 diff --git a/tests/trainer/ppo/v1/test_reissue_inflight_on_cpu.py b/tests/trainer/ppo/v1/test_reissue_inflight_on_cpu.py
 index 3fdceb33a00ceca885e71936ab4975cba8ea1351..fece90c65bb6e24fbedaadfab0da85b3ec6106bc 100644
@@ -23,11 +26,23 @@ index 3fdceb33a00ceca885e71936ab4975cba8ea1351..fece90c65bb6e24fbedaadfab0da85b3
      stub._submit_batch_to_rollout = PPOTrainer._submit_batch_to_rollout.__get__(stub)
      batch = tu.get_tensordict(
          {
+diff --git a/tests/utils/dataset/test_custom_dataloader_on_cpu.py b/tests/utils/dataset/test_custom_dataloader_on_cpu.py
+index 8c93db9c1f2c9d18f61952471542cdd35c47ad3c..3e412acff3b38770f5677ba9fc17a418f104b6f5 100644
+--- a/tests/utils/dataset/test_custom_dataloader_on_cpu.py
++++ b/tests/utils/dataset/test_custom_dataloader_on_cpu.py
+@@ -374,6 +374,7 @@ def trainer_class(replay_types):
+         "_fetch_one_gen_batch",
+         "_next_train_batch",
+         "_submit_batch_to_rollout",
++        "_prompt_tags",
+         "_add_prompts_to_generate",
+         "_add_batch_to_generate",
+         "_add_async_warmup_batches",
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index 1eed28b6e08957bf49f29d19d5882e2673efd637..71e428d57a21fab503462a63c1f4b10605a43911 100644
+index dc186016f22f131ce285b4d6f1d3d7467d582147..65af587ecc46f623185d20004238b1e5f0a8e95c 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
-@@ -1516,7 +1516,7 @@ class PPOTrainer(ABC):
+@@ -1654,7 +1654,7 @@ class PPOTrainer(ABC):
  
      def _submit_batch_to_rollout(self, batch: TensorDict) -> int:
          """Register prompts in TransferQueue and dispatch them for generation."""
@@ -36,7 +51,7 @@ index 1eed28b6e08957bf49f29d19d5882e2673efd637..71e428d57a21fab503462a63c1f4b106
          if self.trainer_mode != "sync":
              tq.kv_batch_put(
                  keys=list(batch["uid"]),
-@@ -1532,6 +1532,10 @@ class PPOTrainer(ABC):
+@@ -1670,6 +1670,10 @@ class PPOTrainer(ABC):
          self.agent_loop_manager.generate_sequences(batch)
          return len(batch)
  
@@ -45,5 +60,5 @@ index 1eed28b6e08957bf49f29d19d5882e2673efd637..71e428d57a21fab503462a63c1f4b106
 +        return [{"is_prompt": True, "status": "pending", "global_steps": self.global_steps} for _ in range(len(batch))]
 +
      def _add_prompts_to_generate(self, num_prompts: int) -> int:
-         """Add an exact number of prompts to the AgentLoopManager."""
-         batch = self._next_train_batch(num_prompts)
+         """Submit requested prompts, or the remaining custom-source tail in async mode."""
+         try:

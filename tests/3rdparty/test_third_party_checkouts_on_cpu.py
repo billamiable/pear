@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,16 +17,26 @@ PROJECTS = {
 PATCH_AUTHOR = "pear <pear@localhost>"
 PATCH_DATE = "Mon, 17 Sep 2001 00:00:00 +0000"  # the date the export gives every patch
 SHORT_COMMIT_LENGTH = 8  # the characters of the upstream commit that the scripts' messages show
-# the recipes that launch on a Ray cluster, and the line by which each verifies verl's checkout before its launch
+# a recipe of a model that runs another model's recipe with its own model file, its last line
+DELEGATION = re.compile(r'^exec bash "\$ROOT/(examples/models/[^"]+/train/run_\w+\.sh)" "\$@"$', re.MULTILINE)
+# the recipes that launch on a Ray cluster themselves, and the line by which each verifies verl's checkout before its
+# launch; the delegating recipes, whose recipe verifies it
+DELEGATING_RECIPES = sorted(
+    path for path in REPO.glob("examples/models/*/train/run_*.sh") if DELEGATION.search(path.read_text())
+)
 RAY_RECIPES = sorted(
     {*REPO.glob("examples/models/*/train/run_*.sh"), *REPO.glob("examples/eval/eval_*.sh")}
-    - {REPO / "examples/eval/eval_general.sh"}
+    - {REPO / "examples/eval/eval_general.sh", *DELEGATING_RECIPES}
 )
 CHECK_LINE = 'bash "$ROOT/3rdparty/verl/scripts/checkout_verl.sh" --check | tee -a "$RUN/train.log"\n'
 LAUNCH_MODULE = "pear.eval.embodied"  # what the LIBERO evaluation recipe launches
 # a Python that records the module it is told to run instead of running it: a recipe's launch then costs nothing;
 # a program it is given with -c, as the recipe's environment gives one, gets no answer
 RECORDING_PYTHON = '#!/bin/sh\nif [ "$1" = -m ]; then echo "$@" >> "$COMMAND_RECORD"; fi\n'
+# a git that computes no patch id and runs every other command: one that reads none of the patches
+NO_PATCH_ID_GIT = (
+    '#!/bin/sh\nfor argument in "$@"; do [ "$argument" = patch-id ] && exit 128; done\nexec "$REAL_GIT" "$@"\n'
+)
 
 
 class StandInProject:
@@ -52,11 +63,13 @@ class StandInProject:
         self.add_patch("value = 2\n", "[module] feat: the value is 2")
 
     def run(self, script: str, *arguments: str, **variables: str) -> subprocess.CompletedProcess:
-        """Runs one of the project's scripts, in an environment of the test alone."""
+        """Runs one of the project's scripts from the stand-in repository's root, as the recipes and the installer run
+        them, in an environment of the test alone."""
         environment = {"PATH": os.environ["PATH"], "HOME": str(self.root), "LMCACHE_SRC": str(self.checkout_dir)}
 
         return subprocess.run(
             ["bash", str(self.project_dir / "scripts" / script), *arguments],
+            cwd=self.root,
             env={**environment, **variables},
             capture_output=True,
             text=True,
@@ -174,6 +187,31 @@ def test_a_checkout_built_from_other_patches_fails_the_check(project):
     assert "has other commits than the patches" in process.stdout
 
 
+def test_a_check_beside_a_stale_worktree_link_still_compares_the_patches(project):
+    # a tree copied from a git worktree: its .git is a file that names a directory this machine does not have
+    project.checkout()
+    project.add_patch("value = 3\n", "[module] feat: the value is 3")
+    (project.root / ".git").write_text(f"gitdir: {project.root / 'missing' / 'worktrees' / 'tree'}\n")
+
+    process = project.checkout("--check")
+
+    assert process.returncode == 1
+    assert "has other commits than the patches" in process.stdout
+
+
+def test_a_check_whose_git_gives_no_patch_ids_fails(project):
+    project.checkout()
+    git = project.root / "bin" / "git"
+    git.parent.mkdir()
+    git.write_text(NO_PATCH_ID_GIT)
+    git.chmod(0o755)
+
+    process = project.checkout("--check", PATH=f"{git.parent}:{os.environ['PATH']}", REAL_GIT=shutil.which("git"))
+
+    assert process.returncode == 1
+    assert "cannot be compared with the patches: git gave 0 ids for 1 patches" in process.stdout
+
+
 @pytest.mark.parametrize("file_name", ["module.py", "new_module.py"])
 def test_a_changed_file_and_a_file_git_does_not_track_both_fail_the_check(project, file_name):
     # verl imports a module that was never added as it imports a committed one
@@ -238,6 +276,14 @@ def test_every_recipe_verifies_verl_s_checkout_before_its_launch(recipe):
 
     assert text.count(CHECK_LINE) == 1
     assert text.index(CHECK_LINE) < text.index("python -m pear.")
+    assert "set -euo pipefail\n" in text
+
+
+@pytest.mark.parametrize("recipe", DELEGATING_RECIPES, ids=lambda recipe: f"{recipe.parent.parent.name}/{recipe.name}")
+def test_a_recipe_that_runs_another_model_s_runs_one_that_verifies_the_checkout(recipe):
+    text = recipe.read_text()
+
+    assert REPO / DELEGATION.search(text).group(1) in RAY_RECIPES
     assert "set -euo pipefail\n" in text
 
 

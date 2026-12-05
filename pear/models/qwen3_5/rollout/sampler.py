@@ -112,12 +112,13 @@ class RolloutRejectionSampler(RejectionSampler, ABC):
 
     def __init__(self, sampler: RolloutSampler, spec_config: SpeculativeConfig, device: torch.device):
         super().__init__(sampler, spec_config, device)
-        # greedy drafts, every row verified: vLLM keeps block verification, FLy, draft distributions and adaptive
-        # verification
+        # greedy drafts, every row verified: vLLM keeps block verification, FLy (also as the entropy cost it adds to
+        # synthetic acceptance), draft distributions and adaptive verification
         self.is_served = (
             spec_config.rejection_sample_method in self.METHODS
             and spec_config.draft_sample_method == "greedy"
             and not self.enable_adaptive_verification
+            and not self.fly_window_size
         )
         # the synthetic acceptance's conditional rate per draft position, none for the lossless rule
         self.rates = self.synthetic_conditional_rates

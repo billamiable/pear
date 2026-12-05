@@ -4,17 +4,14 @@ import subprocess
 import time
 
 import pytest
-from hydra import compose, initialize_config_dir
-from hydra.core.global_hydra import GlobalHydra
 from hydra.errors import MissingConfigException
-from omegaconf import DictConfig
 
 from repository import REPO
+from server_recipe import SERVER_RECIPE_DIR, ServerRecipeConfig
 from waiting import Waiting
 
 # the general evaluation serves and scores with other programs: it is not one of the family recipes
 EVALUATION_RECIPES = sorted(set((REPO / "examples/eval").glob("eval_*.sh")) - {REPO / "examples/eval/eval_general.sh"})
-SERVER_RECIPE_DIR = REPO / "examples/models/qwen3_8_27b_pear/deploy"  # the server's recipe and its gpu/ files
 SERVER_GPUS = sorted(path.stem for path in (SERVER_RECIPE_DIR / "gpu").glob("*.yaml"))  # GPUs with engine arguments
 SERVER_KERNELS = "pear.models.qwen3_5.deploy.deploy_kernels.Qwen3_5DeployKernels"  # the family's deploy kernels
 # stand-ins on a machine without GPUs. For the general evaluation's serve: four GPUs, a training environment's Python
@@ -48,22 +45,6 @@ REPLICA_SETTINGS = (
     "--no-mm-device-do-normalize",
     "--no-numa-bind",
 )
-
-
-class ServerRecipeConfig:
-    """The server's config as run_server.sh composes it: the recipe's directory searched for gpu/<GPU>.yaml, which
-    overrides the family's deploy config."""
-
-    @staticmethod
-    def of(gpu: str) -> DictConfig:
-        overrides = [
-            f"hydra.searchpath=[pkg://pear.models,file://{SERVER_RECIPE_DIR}]",
-            "+qwen3_5=deploy",
-            f"+gpu={gpu}",
-        ]
-        GlobalHydra.instance().clear()
-        with initialize_config_dir(config_dir=str(REPO / "pear" / "configs"), version_base=None):
-            return compose(config_name="server", overrides=[*overrides, "model=/model"])
 
 
 @pytest.fixture
@@ -251,18 +232,6 @@ def test_on_gb300_the_engine_runs_trt_llm_attention_and_leaves_the_megakernels_t
 
     assert engine.attention_config.use_trtllm_attention
     assert engine.gpu_memory_utilization < 1
-
-
-def test_on_the_rtx_5090_the_window_fits_an_fp8_kv_cache_beside_weights_in_host_memory():
-    # the family's package, which imports vLLM: the other recipes' tests do not need it
-    from pear.models.qwen3_5.deploy.memory_plan import MemoryPlan
-
-    config = ServerRecipeConfig.of("rtx5090")
-
-    assert config.engine.kv_cache_dtype == "fp8_e4m3"
-    assert config.engine.max_model_len < ServerRecipeConfig.of("gb300").engine.max_model_len
-    assert config.engine.compilation_config.cudagraph_capture_sizes == [1, 4, 8]
-    assert set(config.env.PEAR_DEPLOY_MEMORY_PLAN.split(",")) == set(MemoryPlan.OPTIONS)
 
 
 def test_on_the_rtx_pro_6000_the_engine_takes_gb300s_window_on_the_models_kv_cache_without_trt_llm_attention():

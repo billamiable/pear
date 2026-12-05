@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [veomni] fix: the engine's initial offload moves the
+ gradients with the parameters
+
+VeOmniEngine.initialize offloaded the gradients with the optimizer states (grad=self._is_offload_optimizer), while
+BaseEngine.to moves the gradients only with the parameters: with optimizer_offload and without param_offload every
+initialize failed on its assertion. The gradients now follow the parameters, as in FSDPEngine.initialize.
+---
+ ...st_veomni_engine_initial_offload_on_cpu.py | 47 +++++++++++++++++++
+ .../workers/engine/veomni/transformer_impl.py |  3 +-
+ 2 files changed, 49 insertions(+), 1 deletion(-)
+ create mode 100644 tests/workers/test_veomni_engine_initial_offload_on_cpu.py
+
+diff --git a/tests/workers/test_veomni_engine_initial_offload_on_cpu.py b/tests/workers/test_veomni_engine_initial_offload_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0acd841b3c67c782a99e185e9af43371fcc9b045
+--- /dev/null
++++ b/tests/workers/test_veomni_engine_initial_offload_on_cpu.py
+@@ -0,0 +1,47 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from types import SimpleNamespace
++
++import pytest
++
++from verl.workers.engine.veomni import transformer_impl
++from verl.workers.engine.veomni.transformer_impl import VeOmniEngine
++
++
++@pytest.mark.parametrize("is_offload_param", [False, True])
++@pytest.mark.parametrize("is_offload_optimizer", [False, True])
++def test_initialize_offloads_the_gradients_with_the_parameters(monkeypatch, is_offload_param, is_offload_optimizer):
++    moves = []
++    monkeypatch.setattr(VeOmniEngine, "_build_model_optimizer", lambda self: None)
++    monkeypatch.setattr(transformer_impl, "get_checkpoint_tensor_converter", lambda module: None)
++    monkeypatch.setattr(transformer_impl, "FSDPCheckpointManager", lambda **kwargs: None)
++    monkeypatch.setattr(transformer_impl, "log_gpu_memory_usage", lambda *args, **kwargs: None)
++    monkeypatch.setattr(transformer_impl, "offload_veomni_model_to_cpu", lambda module: moves.append("model"))
++    monkeypatch.setattr(transformer_impl, "offload_veomni_optimizer", lambda optimizer: moves.append("optimizer"))
++
++    engine = object.__new__(VeOmniEngine)
++    engine.enable_routing_replay = False
++    engine._is_offload_param = is_offload_param
++    engine._is_offload_optimizer = is_offload_optimizer
++    engine.engine_config = SimpleNamespace(mixed_precision=False)
++    engine.model_config = SimpleNamespace(get_processor=lambda: None, trust_remote_code=False)
++    engine.checkpoint_config = None
++    engine.module = engine.lr_scheduler = None
++    engine.optimizer = object()
++
++    # BaseEngine.to refuses gradients that leave without their parameters
++    engine.initialize()
++
++    assert moves == ["model"] * is_offload_param + ["optimizer"] * is_offload_optimizer
+diff --git a/verl/workers/engine/veomni/transformer_impl.py b/verl/workers/engine/veomni/transformer_impl.py
+index fea93e4657e69b7187bc594ecf7e10fe325725b0..67b83134a0e8997abfd9d43b9bf005afc1ca15a9 100644
+--- a/verl/workers/engine/veomni/transformer_impl.py
++++ b/verl/workers/engine/veomni/transformer_impl.py
+@@ -297,11 +297,12 @@ class VeOmniEngine(FSDPEngine):
+             hf_export_dtype=hf_export_dtype,
+         )
+ 
++        # the gradients move with the parameters (BaseEngine.to), as in the FSDP engine
+         self.to(
+             device="cpu",
+             model=self._is_offload_param,
+             optimizer=self._is_offload_optimizer,
+-            grad=self._is_offload_optimizer,
++            grad=self._is_offload_param,
+         )
+ 
+         log_gpu_memory_usage("After offload model/optimizer/grad during init", logger=logger)

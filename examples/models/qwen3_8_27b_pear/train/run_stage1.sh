@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Stage 1 of Qwen3.8-27B's training, from the base model: GRPO on LIBERO's goal, spatial and object suites
-# (libero_gso_all, 1500 episodes) at a 160k response budget with token-mean, 128 groups x 8 per step: the actor on the
-# trainer machines, standalone vLLM replicas (verl's separate_async with hybrid_engine=False) and the simulators on
-# the rollout machines. Run it on the Ray head of a cluster started with scripts/start_ray_node.sh
+# Stage 1 of Qwen3.8-27B's training (or of MODEL_FILE's model), from the base model: GRPO on LIBERO's goal, spatial and
+# object suites (libero_gso_all, 1500 episodes) at a 160k response budget with token-mean, 128 groups x 8 per step: the
+# actor on the trainer machines, standalone vLLM replicas (verl's separate_async with hybrid_engine=False) and the
+# simulators on the rollout machines. Run it on the Ray head of a cluster started with scripts/start_ray_node.sh
 # (examples/README.md). Extra arguments are Hydra overrides; an existing RUN resumes from RUN/ckpt:
 #   WORK_DIR=<work dir> GPU=<gb300 | h100> TRAINER_NNODES=<trainer machines> ROLLOUT_NNODES=<rollout machines> \
 #     RUN=<run dir> bash examples/models/qwen3_8_27b_pear/train/run_stage1.sh
@@ -18,7 +18,9 @@ GPU=${GPU:?gb300 | h100}
 RUN=${RUN:?the run directory}
 TRAINER_NNODES=${TRAINER_NNODES:?the machines started as trainer}
 ROLLOUT_NNODES=${ROLLOUT_NNODES:?the machines started as rollout}
-MODEL=${MODEL:-$WORK_DIR/models/Qwen3.8-27B}
+# the model's file of examples/models: its repository, arguments and sizes, and its weights unless MODEL names others
+# (the repository's download)
+MODEL_FILE=${MODEL_FILE:-$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh}
 VERL_ENV=${VERL_ENV:-$WORK_DIR/envs/verl}
 # the head's own disk: the LOCAL_DIR scripts/start_ray_node.sh got there, with the caches of what is compiled
 LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
@@ -48,7 +50,7 @@ LOGGER=${LOGGER:-'["console","file","tensorboard"]'}
 MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 # the model on this GPU: its arguments, its sizes, its answer parser and its image tokens
 # shellcheck source=../qwen3_8_27b.sh
-source "$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b.sh"
+source "$MODEL_FILE"
 
 # ---- derived ----
 TOOL_CONFIG=$ROOT/pear/envs/libero/configs/tool_config.yaml

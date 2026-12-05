@@ -90,7 +90,7 @@ def prepare_prefill_inputs(
 
 @pytest.fixture
 def drafter(monkeypatch) -> Drafter:
-    # vLLM 0.34's propose without its GPU-only steps: the Triton kernels, Triton itself (vLLM's placeholder on a machine
+    # vLLM's propose without its GPU-only steps: the Triton kernels, Triton itself (vLLM's placeholder on a machine
     # without a GPU driver) and the drafter's forward context
     monkeypatch.setattr(target_dependent_ar, "prepare_prefill_inputs", prepare_prefill_inputs)
     monkeypatch.setattr(Qwen3_5MTPSpeculator, "prepare_draft_steps_kernel", staticmethod(prepare_draft_steps))
@@ -164,7 +164,7 @@ def step_batch() -> types.SimpleNamespace:
 
 
 def profile_propose(mtp: Qwen3_5MTPSpeculator, input_batch: types.SimpleNamespace) -> None:
-    """vLLM 0.34's propose as profile_run's dummy run calls it: eager, without attention."""
+    """vLLM's propose as profile_run's dummy run calls it: eager, without attention."""
     num_reqs = input_batch.num_reqs
 
     mtp.propose(

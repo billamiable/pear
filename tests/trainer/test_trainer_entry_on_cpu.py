@@ -34,9 +34,6 @@ EVERY_RUN_OVERRIDES = [
     "+actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.nccl.rollout_dtype=${actor_rollout_ref.rollout.dtype}",
     "+actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.nccl.fp32_modules=${actor_rollout_ref.rollout.fp32_modules}",
     "+trainer.v1.sampler.max_inflight_sessions=null",
-    "actor_rollout_ref.actor.fsdp_config._target_=pear.trainer.config.PearFSDPEngineConfig",
-    "+actor_rollout_ref.actor.fsdp_config.kernels=null",
-    "+actor_rollout_ref.actor.fsdp_config.use_gpu_backend=false",
     "algorithm.adv_estimator=grpo",
     "algorithm.use_kl_in_reward=False",
     "data.image_key=images",
@@ -59,7 +56,6 @@ EVERY_RUN_OVERRIDES = [
     "actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=512",
     "+actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.nccl.rebuild_group=True",
     "actor_rollout_ref.rollout.multi_turn.max_parallel_calls=1",
-    "actor_rollout_ref.actor.strategy=fsdp2",
     "actor_rollout_ref.actor.use_kl_loss=False",
     "trainer.project_name=pear",
     "trainer.v1.trainer_mode=separate_async",
@@ -77,6 +73,24 @@ EVERY_RUN_OVERRIDES = [
     "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_MNNVL_ENABLE='0'",
     "+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_ALLREDUCE_USE_FLASHINFER='0'",
     "+ray_kwargs.ray_init.runtime_env.env_vars.TOKENIZERS_PARALLELISM='false'",
+]
+# what pear/configs/trainer_backend/veomni.yaml adds: the trainer backend a training and an evaluation default to
+VEOMNI_ENGINE_OVERRIDES = [
+    "model_engine=veomni",
+    "actor_rollout_ref.actor.veomni._target_=pear.trainer.config.PearVeOmniEngineConfig",
+    "+actor_rollout_ref.actor.veomni.kernels=null",
+    "+actor_rollout_ref.actor.veomni.fp32_residual=false",
+    "+actor_rollout_ref.actor.veomni.fp32_modules=[]",
+    "+actor_rollout_ref.actor.veomni.fp32_modules_tf32=false",
+    "+actor_rollout_ref.actor.veomni.optimizer_offload_step=false",
+    "actor_rollout_ref.actor.veomni.mixed_precision=true",
+    "actor_rollout_ref.actor.veomni.entropy_from_logits_with_chunking=true",
+    "actor_rollout_ref.actor.veomni.entropy_checkpointing=true",
+    "actor_rollout_ref.actor.veomni.enable_full_shard=true",
+    "actor_rollout_ref.actor.veomni.hsdp_all_reduce_on_last_micro_batch=true",
+    "actor_rollout_ref.actor.veomni.use_torch_compile=true",
+    "actor_rollout_ref.actor.veomni.forward_prefetch=false",
+    "actor_rollout_ref.actor.optim.lr_scheduler_type=constant",
 ]
 # what pear/configs/training.yaml adds for a training
 TRAINING_OVERRIDES = [
@@ -96,21 +110,23 @@ TRAINING_OVERRIDES = [
     "actor_rollout_ref.model.use_remove_padding=True",
     "actor_rollout_ref.model.enable_gradient_checkpointing=True",
     "actor_rollout_ref.actor.use_dynamic_bsz=True",
-    "actor_rollout_ref.actor.fsdp_config.hsdp_all_reduce_on_last_micro_batch=True",
-    "actor_rollout_ref.actor.fsdp_config.strategy=fsdp2",
     "actor_rollout_ref.actor.entropy_coeff=0",
     "actor_rollout_ref.actor.loss_agg_mode=token-mean",
     "actor_rollout_ref.actor.optim.lr=1e-6",
-    "actor_rollout_ref.actor.entropy_from_logits_with_chunking=True",
-    "actor_rollout_ref.actor.entropy_checkpointing=True",
     "actor_rollout_ref.rollout.topk_log_probs=32",
     "actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode",
     "algorithm.rollout_correction.bypass_mode=True",
     "algorithm.rollout_correction.loss_type=reinforce",
+    "algorithm.rollout_correction.rollout_is=null",
     "algorithm.rollout_correction.score_centering=True",
-    "+actor_rollout_ref.actor.policy_loss.rollout_correction.bypass_mode=True",
-    "+actor_rollout_ref.actor.policy_loss.rollout_correction.loss_type=reinforce",
-    "+actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering=True",
+    # the actor's, the driver's
+    "+actor_rollout_ref.actor.policy_loss.rollout_correction.bypass_mode=${algorithm.rollout_correction.bypass_mode}",
+    "+actor_rollout_ref.actor.policy_loss.rollout_correction.loss_type=${algorithm.rollout_correction.loss_type}",
+    "+actor_rollout_ref.actor.policy_loss.rollout_correction.rollout_is=${algorithm.rollout_correction.rollout_is}",
+    "+actor_rollout_ref.actor.policy_loss.rollout_correction.rollout_is_threshold="
+    "${algorithm.rollout_correction.rollout_is_threshold}",
+    "+actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering="
+    "${algorithm.rollout_correction.score_centering}",
     "+trainer.node_label=trainer",
     "trainer.val_before_train=False",
     "trainer.val_only=False",
@@ -232,14 +248,18 @@ class RunnerBeforeItsTrainer(PearTaskRunner):
 
 def test_the_training_s_config_is_verl_s_with_pear_s_overrides():
     pear_config = Composition.of(REPO / "pear" / "configs", "training", [])
-    verl_config = Composition.of(VERL_CONFIGS, "ppo_trainer", [*EVERY_RUN_OVERRIDES, *TRAINING_OVERRIDES])
+    verl_config = Composition.of(
+        VERL_CONFIGS, "ppo_trainer", [*EVERY_RUN_OVERRIDES, *VEOMNI_ENGINE_OVERRIDES, *TRAINING_OVERRIDES]
+    )
 
     assert pear_config == verl_config
 
 
 def test_the_evaluation_s_config_is_verl_s_with_pear_s_overrides():
     pear_config = Composition.of(REPO / "pear" / "configs", "embodied", ["trainer.eval_step=7"])
-    verl_config = Composition.of(VERL_CONFIGS, "ppo_trainer", [*EVERY_RUN_OVERRIDES, *EVALUATION_OVERRIDES])
+    verl_config = Composition.of(
+        VERL_CONFIGS, "ppo_trainer", [*EVERY_RUN_OVERRIDES, *VEOMNI_ENGINE_OVERRIDES, *EVALUATION_OVERRIDES]
+    )
 
     assert pear_config == verl_config
 

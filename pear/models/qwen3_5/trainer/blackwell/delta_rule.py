@@ -74,7 +74,7 @@ class BlackwellDeltaRule(torch.autograd.Function):
                     output_transition=True,
                     plan_name=None,
                     **BlackwellDeltaRule.GDN_FLAGS,
-                )
+                )[:2]
                 summary_state, transition = summary_state[0].float(), transition[0].float()
             else:
                 summary_state = torch.zeros(HO, V, K, device=q.device, dtype=torch.float32)
@@ -88,7 +88,7 @@ class BlackwellDeltaRule(torch.autograd.Function):
                 initial_state = torch.zeros(len(cu_seqlens_cpu) - 1, HO, V, K, device=q.device, dtype=torch.float32)
                 initial_state[0] = incoming_state
 
-        o, _, _ = ops.gated_delta_net_fwd(
+        o = ops.gated_delta_net_fwd(
             q3,
             k3,
             v3,
@@ -101,7 +101,7 @@ class BlackwellDeltaRule(torch.autograd.Function):
             checkpoint_every_n_tokens=0,
             plan_name=BlackwellDeltaRule.PLAN,
             **BlackwellDeltaRule.GDN_FLAGS,
-        )
+        )[0]
 
         needs_backward = any(ctx.needs_input_grad)
         if needs_backward:
@@ -140,7 +140,7 @@ class BlackwellDeltaRule(torch.autograd.Function):
                     output_transition=True,
                     plan_name=None,
                     **BlackwellDeltaRule.GDN_FLAGS,
-                )
+                )[:2]
                 summary_gradient, transposed_transition = summary_gradient[0].float(), transposed_transition[0].float()
             else:
                 summary_gradient = torch.zeros(HO, V, K, device=do3.device, dtype=torch.float32)

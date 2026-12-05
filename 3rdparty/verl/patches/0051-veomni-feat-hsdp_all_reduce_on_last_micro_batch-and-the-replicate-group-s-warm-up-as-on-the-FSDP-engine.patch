@@ -1,0 +1,435 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [veomni] feat: hsdp_all_reduce_on_last_micro_batch and the
+ replicate group's warm-up, as on the FSDP engine
+
+Under HSDP (dp_replicate above 1), veomni.hsdp_all_reduce_on_last_micro_batch all-reduces the gradients across the
+replicas on the final micro-batch only; every micro-batch still reduce-scatters within its shard group. A training
+engine all-reduces on the replicate group right after sharding, the FSDP engine's warm-up (now in fsdp_utils), and the
+update drops each micro-batch's model_output as the FSDP engine does. Off by default.
+---
+ ..._fsdp_gradient_accumulation_sync_on_cpu.py |   3 +-
+ .../test_veomni_hsdp_gradient_sync_on_cpu.py  | 136 ++++++++++++++++++
+ .../config/_generated_ppo_veomni_trainer.yaml |   3 +
+ verl/trainer/config/engine/veomni.yaml        |   4 +
+ verl/utils/fsdp_utils.py                      |  25 ++++
+ verl/workers/config/engine.py                 |   4 +
+ verl/workers/engine/fsdp/transformer_impl.py  |  22 +--
+ .../workers/engine/veomni/transformer_impl.py |  49 ++++++-
+ 8 files changed, 220 insertions(+), 26 deletions(-)
+ create mode 100644 tests/workers/test_veomni_hsdp_gradient_sync_on_cpu.py
+
+diff --git a/tests/workers/test_fsdp_gradient_accumulation_sync_on_cpu.py b/tests/workers/test_fsdp_gradient_accumulation_sync_on_cpu.py
+index b76adfacc3f27e426696717976c5216b28219cb4..280171661cb29da9f54dc72056740fecf1ee4ec8 100644
+--- a/tests/workers/test_fsdp_gradient_accumulation_sync_on_cpu.py
++++ b/tests/workers/test_fsdp_gradient_accumulation_sync_on_cpu.py
+@@ -26,6 +26,7 @@ from torch.distributed.device_mesh import init_device_mesh
+ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+ from torch.distributed.fsdp import ShardingStrategy, fully_shard
+ 
++from verl.utils import fsdp_utils
+ from verl.workers.engine.fsdp import transformer_impl
+ from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+ 
+@@ -315,7 +316,7 @@ def _replicate_warm_up_worker(rank, world_size, rendezvous_file, out_dir):
+             return all_reduce(tensor, group=group, **kwargs)
+ 
+         dist.all_reduce = recording_all_reduce
+-        transformer_impl.get_device_id = lambda: "cpu"
++        fsdp_utils.get_device_id = lambda: "cpu"
+         transformer_impl.log_gpu_memory_usage = lambda *args, **kwargs: None  # it queries CUDA even without a GPU
+         engine._warm_up_replicate_group(model)
+         (Path(out_dir) / f"{rank}.json").write_text(json.dumps(calls))
+diff --git a/tests/workers/test_veomni_hsdp_gradient_sync_on_cpu.py b/tests/workers/test_veomni_hsdp_gradient_sync_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0d45e1fac00f637bde9fb78c2ebb587983d7dcb
+--- /dev/null
++++ b/tests/workers/test_veomni_hsdp_gradient_sync_on_cpu.py
+@@ -0,0 +1,136 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++from tensordict import TensorDict
++
++from verl.utils import tensordict_utils as tu
++from verl.workers.engine.veomni import transformer_impl
++from verl.workers.engine.veomni.transformer_impl import VeOmniEngine
++
++REPLICATE_GROUP = object()  # the HSDP replicate group VeOmni's parallel state names
++
++
++class _HSDPModule:
++    def __init__(self, events):
++        self.events = events
++
++    def set_requires_all_reduce(self, requires_all_reduce):
++        self.events.append(("all_reduce", requires_all_reduce))
++
++
++def _make_engine(monkeypatch, *, hsdp_all_reduce_on_last_micro_batch=True, dp_replicate_enabled=True):
++    state = SimpleNamespace(
++        dp_replicate_enabled=dp_replicate_enabled, dp_replicate_group=REPLICATE_GROUP, ulysses_size=1
++    )
++    monkeypatch.setattr(transformer_impl.parallel_state, "get_parallel_state", lambda: state)
++    engine = object.__new__(VeOmniEngine)
++    engine.events = []
++    engine.module = _HSDPModule(engine.events)
++    engine.engine_config = SimpleNamespace(
++        hsdp_all_reduce_on_last_micro_batch=hsdp_all_reduce_on_last_micro_batch, forward_only=False
++    )
++    return engine
++
++
++@pytest.mark.parametrize("is_last_micro_batch", [False, True])
++def test_under_hsdp_the_replicas_all_reduce_on_the_last_micro_batch_only(monkeypatch, is_last_micro_batch):
++    engine = _make_engine(monkeypatch)
++
++    with engine._replica_all_reduce_context(False, is_last_micro_batch):
++        engine.events.append("backward")
++
++    deferred_events = [("all_reduce", False), "backward", ("all_reduce", True)]
++    assert engine.events == (["backward"] if is_last_micro_batch else deferred_events)
++
++
++@pytest.mark.parametrize(
++    "hsdp_all_reduce_on_last_micro_batch,dp_replicate_enabled,forward_only",
++    [(False, True, False), (True, False, False), (True, True, True)],
++)
++def test_the_all_reduce_runs_on_every_micro_batch_but_under_hsdp_with_the_option(
++    monkeypatch, hsdp_all_reduce_on_last_micro_batch, dp_replicate_enabled, forward_only
++):
++    engine = _make_engine(
++        monkeypatch,
++        hsdp_all_reduce_on_last_micro_batch=hsdp_all_reduce_on_last_micro_batch,
++        dp_replicate_enabled=dp_replicate_enabled,
++    )
++
++    with engine._replica_all_reduce_context(forward_only, False):
++        engine.events.append("backward")
++
++    assert engine.events == ["backward"]
++
++
++def test_the_all_reduce_comes_back_after_a_failed_backward(monkeypatch):
++    engine = _make_engine(monkeypatch)
++
++    with pytest.raises(RuntimeError, match="backward failed"):
++        with engine._replica_all_reduce_context(False, False):
++            raise RuntimeError("backward failed")
++
++    assert engine.events == [("all_reduce", False), ("all_reduce", True)]
++
++
++@pytest.mark.parametrize("return_model_output", [False, True])
++def test_forward_backward_batch_defers_all_but_the_last_all_reduce_and_drops_model_output(
++    monkeypatch, return_model_output
++):
++    engine = _make_engine(monkeypatch)
++    engine.enable_routing_replay = False
++    engine.get_data_parallel_group = lambda: None
++    engine.get_data_parallel_size = lambda: 1
++
++    def forward_step(micro_batch, loss_function, forward_only):
++        engine.events.append("forward")
++        return micro_batch["loss"].sum(), {"metrics": {}, "model_output": {"log_probs": micro_batch["loss"]}}
++
++    engine.forward_step = forward_step
++    micro_batches = [
++        TensorDict({"loss": torch.tensor([float(i)], requires_grad=True)}, batch_size=[1]) for i in range(3)
++    ]
++    monkeypatch.setattr(transformer_impl, "prepare_micro_batches", lambda **_: (micro_batches, None))
++    monkeypatch.setattr(transformer_impl, "postprocess_batch_func", lambda output_lst, indices, data: output_lst)
++    monkeypatch.setattr(transformer_impl, "get_device_id", lambda: "cpu")
++    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
++
++    data = TensorDict({"loss_mask": torch.ones(3)}, batch_size=[3])
++    tu.assign_non_tensor(data, return_model_output=return_model_output)
++    outputs = engine.forward_backward_batch(data, loss_function=lambda: None)
++
++    deferred_events = [("all_reduce", False), "forward", ("all_reduce", True)]
++    assert engine.events == deferred_events * 2 + ["forward"]
++    assert all(("model_output" in output) == return_model_output for output in outputs)
++    assert all(micro_batch["loss"].grad is not None for micro_batch in micro_batches)
++
++
++@pytest.mark.parametrize(
++    "forward_only,dp_replicate_enabled,is_warmed_up", [(False, True, True), (True, True, False), (False, False, False)]
++)
++def test_the_replicate_group_is_warmed_up_by_a_training_engine_under_hsdp(
++    monkeypatch, forward_only, dp_replicate_enabled, is_warmed_up
++):
++    engine = _make_engine(monkeypatch, dp_replicate_enabled=dp_replicate_enabled)
++    engine.engine_config.forward_only = forward_only
++    warm_ups = []
++    monkeypatch.setattr(transformer_impl, "warm_up_replicate_group", lambda module, group: warm_ups.append(group))
++    monkeypatch.setattr(transformer_impl, "log_gpu_memory_usage", lambda *args, **kwargs: None)
++
++    engine._warm_up_replicate_group(torch.nn.Linear(2, 2))
++
++    assert warm_ups == ([REPLICATE_GROUP] if is_warmed_up else [])
+diff --git a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+index 5013f14f39cb536a5da06651c918eb0511345053..fc134998fbdaaf57d6582bc9eb56e2be442b0de0 100644
+--- a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+@@ -34,6 +34,7 @@ actor_rollout_ref:
+       frozen_ple_dtype: null
+       mixed_precision: true
+       low_precision_reduce_scatter_comm: false
++      hsdp_all_reduce_on_last_micro_batch: false
+       seed: 42
+       full_determinism: false
+       init_device: meta
+@@ -239,6 +240,7 @@ actor_rollout_ref:
+       frozen_ple_dtype: null
+       mixed_precision: true
+       low_precision_reduce_scatter_comm: false
++      hsdp_all_reduce_on_last_micro_batch: false
+       seed: ${oc.select:actor_rollout_ref.actor.veomni.seed,42}
+       full_determinism: false
+       init_device: meta
+@@ -575,6 +577,7 @@ critic:
+     frozen_ple_dtype: null
+     mixed_precision: true
+     low_precision_reduce_scatter_comm: false
++    hsdp_all_reduce_on_last_micro_batch: false
+     seed: 42
+     full_determinism: false
+     init_device: meta
+diff --git a/verl/trainer/config/engine/veomni.yaml b/verl/trainer/config/engine/veomni.yaml
+index 3303b9a627c53f55bf64d711146cde37d28454ac..a95dada284861dd2c960af475659e7f2131e0538 100644
+--- a/verl/trainer/config/engine/veomni.yaml
++++ b/verl/trainer/config/engine/veomni.yaml
+@@ -26,6 +26,10 @@ mixed_precision: true
+ # Requires CUDA FSDP2 with mixed_precision; affects backward gradient communication only.
+ low_precision_reduce_scatter_comm: false
+ 
++# With HSDP (fsdp_size below the data-parallel size): all-reduce the gradients across the replicas on the final
++# micro-batch only, while every micro-batch still reduce-scatters within its shard group.
++hsdp_all_reduce_on_last_micro_batch: false
++
+ # Random seed for reproducibility.
+ seed: 42
+ 
+diff --git a/verl/utils/fsdp_utils.py b/verl/utils/fsdp_utils.py
+index df4bb9be03a0ad97272fce285bb62f0bbae03c1f..00e06525b855acbe20f2bb79f9daa2ee7156fe01 100644
+--- a/verl/utils/fsdp_utils.py
++++ b/verl/utils/fsdp_utils.py
+@@ -638,6 +638,31 @@ def apply_fsdp2(model, fsdp_kwargs, config):
+                 m.set_modules_to_forward_prefetch(next_targets)
+ 
+ 
++def warm_up_replicate_group(module: nn.Module, group) -> None:
++    """All-reduce on an HSDP replicate group while the device memory is still free: one element, then the largest
++    FSDP2 unit's gradient shard."""
++    # NCCL sets up a group's communicator and buffers at its first collective, outside PyTorch's allocator, which may
++    # hold the whole device by then: the first update's gradient all-reduce across the replicas
++    largest_shard_element_n = 0
++    for unit in module.modules():
++        if isinstance(unit, FSDPModule):
++            nested_param_ids = {
++                id(p)
++                for sub in unit.modules()
++                if sub is not unit and isinstance(sub, FSDPModule)
++                for p in sub.parameters()
++            }
++            largest_shard_element_n = max(
++                largest_shard_element_n,
++                sum(p.to_local().numel() for p in unit.parameters() if id(p) not in nested_param_ids),
++            )
++
++    # one element sets up the connections of small messages, the largest unit's gradient shard (fp32, the default
++    # reduce dtype) those of large ones: the update's all-reduces then allocate nothing
++    for element_n in (1, largest_shard_element_n):
++        dist.all_reduce(torch.zeros(element_n, dtype=torch.float32, device=get_device_id()), group=group)
++
++
+ def get_shard_placement_fn(fsdp_size):
+     """Choose the dimension that can divide fsdp_size to avoid padding"""
+ 
+diff --git a/verl/workers/config/engine.py b/verl/workers/config/engine.py
+index c459247cd3eb3661c404a606666408b754611f57..5269b2b057de4057cdcfa11490eb16aa431b5db2 100644
+--- a/verl/workers/config/engine.py
++++ b/verl/workers/config/engine.py
+@@ -406,6 +406,9 @@ class VeOmniEngineConfig(EngineConfig):
+         low_precision_reduce_scatter_comm (bool): Use VeOmni's node-local BF16 ReduceScatter
+             transport while retaining FP32 accumulation and output. Requires mixed precision
+             and only affects backward gradient communication. Default False.
++        hsdp_all_reduce_on_last_micro_batch (bool): With HSDP (dp_replicate above 1): all-reduce the
++            gradients across the replicas on the final micro-batch only; every micro-batch still
++            reduce-scatters within its shard group. Default False.
+         pad_to_length (bool): Round every packed micro-batch up to a multiple of
+             ``pad_to_length_bucket`` tokens, so the packed shape only takes a handful of distinct
+             values instead of a new one per micro-batch, which avoids repeated kernel
+@@ -458,6 +461,7 @@ class VeOmniEngineConfig(EngineConfig):
+     full_determinism: bool = False
+     mixed_precision: bool = False
+     low_precision_reduce_scatter_comm: bool = False
++    hsdp_all_reduce_on_last_micro_batch: bool = False
+     init_device: str = "meta"
+     enable_full_shard: bool = False
+     ckpt_manager: Literal["dcp"] = "dcp"
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 25f0ce60f4203fb02a8264a84f66ff36fc34fe5d..48fcfd0f4f1e060adab03651cd1d6aef9455c800 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -58,6 +58,7 @@ from verl.utils.fsdp_utils import (
+     offload_fsdp_model_to_cpu,
+     offload_fsdp_optimizer,
+     replace_lora_wrapper,
++    warm_up_replicate_group,
+ )
+ from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
+ from verl.utils.py_functional import convert_to_regular_types
+@@ -605,29 +606,12 @@ class FSDPEngine(BaseEngine):
+ 
+     def _warm_up_replicate_group(self, module):
+         """All-reduce on an HSDP training engine's replicate group while the device memory is still free."""
+-        # NCCL sets up a group's communicator and buffers at its first collective, outside PyTorch's allocator, which
+-        # may hold the whole device by then: the first update's gradient all-reduce across the replicas, which only
+-        # FSDP2 training on a 2D mesh does
++        # the first update's gradient all-reduce across the replicas, which only FSDP2 training on a 2D mesh does
+         config = self.engine_config
+         if config.forward_only or config.strategy != "fsdp2" or self.device_mesh.ndim != 2:
+             return
+ 
+-        largest = 0
+-        for unit in module.modules():
+-            if isinstance(unit, FSDPModule):
+-                nested = {
+-                    id(p)
+-                    for sub in unit.modules()
+-                    if sub is not unit and isinstance(sub, FSDPModule)
+-                    for p in sub.parameters()
+-                }
+-                largest = max(largest, sum(p.to_local().numel() for p in unit.parameters() if id(p) not in nested))
+-
+-        # one element sets up the connections of small messages, the largest unit's gradient shard (fp32, the default
+-        # reduce dtype) those of large ones: the update's all-reduces then allocate nothing
+-        group = self.device_mesh.get_group("ddp")
+-        for numel in (1, largest):
+-            torch.distributed.all_reduce(torch.zeros(numel, dtype=torch.float32, device=get_device_id()), group=group)
++        warm_up_replicate_group(module, self.device_mesh.get_group("ddp"))
+         log_gpu_memory_usage("After the HSDP replicate group's warm-up", logger=None)
+ 
+     def train_mode(self, **kwargs):
+diff --git a/verl/workers/engine/veomni/transformer_impl.py b/verl/workers/engine/veomni/transformer_impl.py
+index 67b83134a0e8997abfd9d43b9bf005afc1ca15a9..bf5f99e1888ffa82bf6123953a53b3166d824b83 100644
+--- a/verl/workers/engine/veomni/transformer_impl.py
++++ b/verl/workers/engine/veomni/transformer_impl.py
+@@ -14,7 +14,7 @@
+ 
+ 
+ import logging
+-from contextlib import nullcontext
++from contextlib import contextmanager, nullcontext
+ from dataclasses import dataclass, field, fields
+ from typing import Any, Callable, Optional, Sequence
+ 
+@@ -36,7 +36,7 @@ from verl.trainer.config import CheckpointConfig
+ from verl.utils import tensordict_utils as tu
+ from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+ from verl.utils.device import get_device_id, get_device_name
+-from verl.utils.fsdp_utils import fsdp_version
++from verl.utils.fsdp_utils import fsdp_version, warm_up_replicate_group
+ from verl.utils.model import convert_weight_keys
+ from verl.utils.profiler import log_gpu_memory_usage
+ from verl.utils.ulysses import (
+@@ -428,6 +428,7 @@ class VeOmniEngine(FSDPEngine):
+             frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
+         )
+         log_gpu_memory_usage("After parallelize model", logger=logger)
++        self._warm_up_replicate_group(module)
+ 
+         if not self.engine_config.forward_only:
+             # Initialize optimizer with model parameters and config settings
+@@ -442,6 +443,15 @@ class VeOmniEngine(FSDPEngine):
+         self.optimizer = optimizer
+         self.lr_scheduler = lr_scheduler
+ 
++    def _warm_up_replicate_group(self, module):
++        """All-reduce on an HSDP training engine's replicate group while the device memory is still free."""
++        state = parallel_state.get_parallel_state()
++        if self.engine_config.forward_only or not state.dp_replicate_enabled:
++            return
++
++        warm_up_replicate_group(module, state.dp_replicate_group)
++        log_gpu_memory_usage("After the HSDP replicate group's warm-up", logger=logger)
++
+     def optimizer_step(self):
+         """
+         Perform an optimization step using the optimizer.
+@@ -500,6 +510,7 @@ class VeOmniEngine(FSDPEngine):
+                 self._router_replay.begin_replay()
+ 
+         ctx = torch.no_grad() if forward_only else nullcontext()
++        is_model_output_returned = tu.get_non_tensor_data(data=data, key="return_model_output", default=False)
+ 
+         # Wrap the per-step body in try/finally so the controller is always
+         # reset to DISABLED even if forward / backward / postprocess raises.
+@@ -510,13 +521,18 @@ class VeOmniEngine(FSDPEngine):
+         try:
+             output_lst = []
+ 
+-            for micro_batch in micro_batches:
+-                with ctx:
++            for micro_batch_idx, micro_batch in enumerate(micro_batches):
++                is_last_micro_batch = micro_batch_idx == len(micro_batches) - 1
++                with ctx, self._replica_all_reduce_context(forward_only, is_last_micro_batch):
+                     loss, meta_info = self.forward_step(
+                         micro_batch, loss_function=loss_function, forward_only=forward_only
+                     )
+-                if not forward_only:
+-                    loss.backward()
++                    if not forward_only:
++                        loss.backward()
++                        if not is_model_output_returned:
++                            # as the FSDP engine: the update discards model_output, which kept would accumulate
++                            # full-length nested tensors across the mini-batch
++                            meta_info.pop("model_output", None)
+ 
+                 output_lst.append(meta_info)
+ 
+@@ -526,6 +542,27 @@ class VeOmniEngine(FSDPEngine):
+             if rr_active:
+                 self._router_replay.clear()
+ 
++    @contextmanager
++    def _replica_all_reduce_context(self, forward_only: bool, is_last_micro_batch: bool):
++        """A training micro-batch's context, without the all-reduce across HSDP replicas before the last micro-batch
++        under hsdp_all_reduce_on_last_micro_batch."""
++        is_all_reduce_deferred = (
++            not forward_only
++            and not is_last_micro_batch
++            and self.engine_config.hsdp_all_reduce_on_last_micro_batch
++            and parallel_state.get_parallel_state().dp_replicate_enabled
++        )
++        if not is_all_reduce_deferred:
++            yield
++            return
++
++        # the micro-batch still reduce-scatters its gradients within its shard group
++        self.module.set_requires_all_reduce(False)
++        try:
++            yield
++        finally:
++            self.module.set_requires_all_reduce(True)
++
+     def get_data_parallel_rank(self):
+         return parallel_state.get_parallel_state().device_mesh.get_local_rank("dp")
+ 

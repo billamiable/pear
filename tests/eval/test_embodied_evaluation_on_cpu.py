@@ -26,7 +26,8 @@ class RecordingTrainer(EmbodiedEvaluationTrainer):
 
     def __init__(self, rows: int, tool_selection: list[str] | None = None) -> None:
         self.global_steps = STEP
-        self.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 1}}})
+        # data: verl's batch fetch reads its custom_dataloader, none here
+        self.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 1}}, "data": {}})
         # rows as verl's collate_fn makes them: tensors, and numpy object arrays for the rest
         self.train_dataloader_it = iter(
             [

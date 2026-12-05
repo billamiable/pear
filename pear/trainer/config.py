@@ -1,37 +1,40 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from omegaconf import DictConfig, OmegaConf
 
-from pear.trainer.engine import PearFSDPEngine
-from verl.workers.config import FSDPEngineConfig
+from pear.trainer.engine import PearVeOmniEngine
+from verl.workers.config import VeOmniEngineConfig
 
 
 @dataclass
-class PearFSDPEngineConfig(FSDPEngineConfig):
-    """verl's FSDP engine config with the keys of PEAR's engine: a model family's training kernels and whether they
-    install a GPU generation's backend."""
+class PearVeOmniEngineConfig(VeOmniEngineConfig):
+    """verl's VeOmni engine config with the keys of PEAR's engine: a model family's training kernels and their GPU
+    backend, what computes in fp32 and where the optimizer states live."""
 
-    # a model family's training kernels, by class path (pear/models/kernels.py); None: verl's engine as it is
+    # a model family's training kernels, by class path (pear/models/kernels.py), which adapt VeOmni's own model code to
+    # the FSDP engine's inputs and patch it with the backend of the machine's GPU generation; None: verl's engine on
+    # VeOmni's own model code and inputs
     kernels: str | None = None
-    # whether the kernels install the backend of the machine's GPU generation, beside what they install on any GPU
-    use_gpu_backend: bool = False
+    # the layers take the residual stream in fp32, uncast: the kernels' own stream
+    fp32_residual: bool = False
+    # submodules, by name, that gather their parameters and compute in fp32
+    fp32_modules: list[str] = field(default_factory=list)
+    # those modules' matmuls on TF32 tensor cores, not in IEEE fp32
+    fp32_modules_tf32: bool = False
+    # the optimizer states on the host but for the update, which brings them onto the device
+    optimizer_offload_step: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
 
-        if self.use_gpu_backend and not self.kernels:
-            raise ValueError(
-                "actor.fsdp_config.use_gpu_backend requires actor.fsdp_config.kernels, whose GPU backend it is."
-            )
-        # verl only keeps FSDP2 from casting the layers' inputs back: the fp32 stream itself is a model family's
-        if (self.mixed_precision or {}).get("fp32_residual") and not self.kernels:
-            raise ValueError(
-                "actor.fsdp_config.mixed_precision.fp32_residual requires actor.fsdp_config.kernels, "
-                "whose stream it is."
-            )
+        # the residual stream is the kernels' own
+        if self.fp32_residual and not self.kernels:
+            raise ValueError("actor.veomni.fp32_residual requires actor.veomni.kernels, whose stream it is.")
+        if self.optimizer_offload_step and not (self.optimizer_offload and not self.forward_only):
+            raise ValueError("actor.veomni.optimizer_offload_step requires training with optimizer_offload")
         # importing this class registered PEAR's engine; another device or vendor key may still win the lookup
-        if self.kernels:
-            PearFSDPEngine.require_registered(self.strategy)
+        if self.kernels or self.fp32_modules:
+            PearVeOmniEngine.require_registered(self.strategy)
 
 
 class RunConfig:

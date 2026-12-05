@@ -32,14 +32,18 @@ What the port takes and changes:
 - tests/v1/test_vllm_kv_cache_group_edits.py covers the HND re-view, its detection as NL_X_NB_NH_BS_CS at the
   scheduler block size (detect_format and get_block_size from lmcache.v1.common since #6530), and the refusal of a
   non-contiguous HND tensor; the patch had no test.
+- On v0.5.9 the group loop takes each layer's spec from group_layer_specs and its kind from _layer_kind
+  (#6608, #6909), which read vLLM's KVCacheGroup and its manager config on a vLLM with
+  vllm-project/vllm#61452, where get_kv_cache_spec_kind is gone; the registration log reads the first
+  layer's spec and kind through them.
 ---
  .../integration/vllm/kv_cache_group_edits.md  | 13 ++--
  .../integration/vllm/kv_cache_group_edits.py  | 69 ++++++++++++++++-
  tests/v1/test_vllm_kv_cache_group_edits.py    | 74 ++++++++++++++++++-
- 3 files changed, 147 insertions(+), 9 deletions(-)
+ 3 files changed, 146 insertions(+), 10 deletions(-)
 
 diff --git a/docs/design/integration/vllm/kv_cache_group_edits.md b/docs/design/integration/vllm/kv_cache_group_edits.md
-index 5419ece308ed739cff8e4eccecfd58913562c6bd..4258b7a8e0412e1ae6b2a586c02077af5287fdb3 100644
+index b027853841c252a81d44e830b990a4cc2ab2a20b..a1cde186a1d287c0cddbc82993a9ea8e4b1c5d12 100644
 --- a/docs/design/integration/vllm/kv_cache_group_edits.md
 +++ b/docs/design/integration/vllm/kv_cache_group_edits.md
 @@ -118,11 +118,14 @@ edited view is NHD-shaped by construction, so under an HND hint the detector
@@ -63,10 +67,10 @@ index 5419ece308ed739cff8e4eccecfd58913562c6bd..4258b7a8e0412e1ae6b2a586c02077af
  vLLM-Ascend registers the same scheduler-versus-kernel mismatch as a `(K, V)`
  pair of rank-4 planes at the kernel block size. Both releases use the same
 diff --git a/lmcache/integration/vllm/kv_cache_group_edits.py b/lmcache/integration/vllm/kv_cache_group_edits.py
-index 40fa3dc936d0e65d8a495d39f4b254e0322d42cb..d2a913f6e2095179133f6e95f19390d52e955b81 100644
+index ef68870160cbde028f4a19386e884597d113bcd6..0f33c6d712d559dae2d576584a41fe57a803301e 100644
 --- a/lmcache/integration/vllm/kv_cache_group_edits.py
 +++ b/lmcache/integration/vllm/kv_cache_group_edits.py
-@@ -474,7 +474,7 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
+@@ -519,7 +519,7 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
          self,
          spec: KVCacheSpec,
          kv_cache: RegisteredKVCache,
@@ -75,7 +79,7 @@ index 40fa3dc936d0e65d8a495d39f4b254e0322d42cb..d2a913f6e2095179133f6e95f19390d5
      ) -> torch.Tensor:
          """Re-view ``kv_cache`` at logical-block granularity.
  
-@@ -482,7 +482,8 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
+@@ -527,7 +527,8 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
          kernel_block_size, num_kv_heads, head_size)`` (vLLM <= 0.25.x) or as
          ``(num_kernel_pages, num_kv_heads, kernel_block_size, 2 * head_size)``
          (vLLM >= 0.26.0); the result is ``(num_logical_blocks, 2,
@@ -85,7 +89,7 @@ index 40fa3dc936d0e65d8a495d39f4b254e0322d42cb..d2a913f6e2095179133f6e95f19390d5
  
          A rank-4 tensor is re-viewed in memory order, since vLLM registers it
          as a permute view of the backend's physical layout. A rank-5 tensor
-@@ -496,6 +497,12 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
+@@ -541,6 +542,12 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
                  exactly (which would indicate an undeclared packed layout that
                  must not be edited).
          """
@@ -98,7 +102,7 @@ index 40fa3dc936d0e65d8a495d39f4b254e0322d42cb..d2a913f6e2095179133f6e95f19390d5
          if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim not in (5, 4):
              got = (
                  tuple(kv_cache.shape)
-@@ -573,6 +580,44 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
+@@ -618,6 +625,44 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
              int(spec.page_size_bytes),
          )
  
@@ -143,21 +147,20 @@ index 40fa3dc936d0e65d8a495d39f4b254e0322d42cb..d2a913f6e2095179133f6e95f19390d5
  
  ######################
  # vLLM 0.26.0 or later
-@@ -1117,6 +1162,26 @@ def apply_kv_cache_group_edits(
+@@ -1182,7 +1227,25 @@ def apply_kv_cache_group_edits(
+     edited = dict(kv_caches)
      counts: Counter[str] = Counter()
      for group in kv_cache_config.kv_cache_groups:
-         per_layer_specs = getattr(group.kv_cache_spec, "kv_cache_specs", None)
-+        if group.layer_names:
+-        for name, spec in group_layer_specs(group).items():
++        layer_specs = group_layer_specs(group)
++        if layer_specs:
 +            # Each group's kind, sizes, layout and registered shape, once.
-+            first_layer_name = group.layer_names[0]
-+            first_layer_spec = group.kv_cache_spec
-+            if per_layer_specs:
-+                first_layer_spec = per_layer_specs[first_layer_name]
++            first_layer_name, first_layer_spec = next(iter(layer_specs.items()))
 +            first_layer_cache = kv_caches[first_layer_name]
 +            logger.info(
 +                "KV cache group %s: block_size=%s page_size_bytes=%s layout=%s "
 +                "registered=%s",
-+                get_kv_cache_spec_kind(first_layer_spec).name,
++                _layer_kind(group, first_layer_spec).name,
 +                first_layer_spec.block_size,
 +                first_layer_spec.page_size_bytes,
 +                layout_hints.get("kv_layout", "none"),
@@ -167,11 +170,12 @@ index 40fa3dc936d0e65d8a495d39f4b254e0322d42cb..d2a913f6e2095179133f6e95f19390d5
 +                    else tuple(first_layer_cache.shape)
 +                ),
 +            )
-         for name in group.layer_names:
-             spec = per_layer_specs[name] if per_layer_specs else group.kv_cache_spec
++        for name, spec in layer_specs.items():
+             kind = _layer_kind(group, spec)
              for edit in _EDITS:
+                 if edit.matches(spec, kv_caches[name], kind):
 diff --git a/tests/v1/test_vllm_kv_cache_group_edits.py b/tests/v1/test_vllm_kv_cache_group_edits.py
-index 40a8c2502df2fa54db7d7f4eadb025ed0d4163db..efc32005558a9e9689ce353bc65641a947411e13 100644
+index 67e60bd3076ccb2cb8b1d74d7fca4b1b8acf2462..e2f43f21b168bf4126f97bf8e8f5060c0e479dc2 100644
 --- a/tests/v1/test_vllm_kv_cache_group_edits.py
 +++ b/tests/v1/test_vllm_kv_cache_group_edits.py
 @@ -268,7 +268,10 @@ def _hybrid_config(

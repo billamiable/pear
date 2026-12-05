@@ -10,36 +10,31 @@ if TYPE_CHECKING:  # annotations only
     import torch
     from vllm.config import VllmConfig
 
-    from verl.workers.config import FSDPEngineConfig
+    from pear.trainer.config import PearVeOmniEngineConfig
 
 
 class TrainingKernels(ABC):
-    """A model family's training kernels for the module the FSDP engine built, named by fsdp_config.kernels as a
-    class path: what the family installs on any GPU and, with fsdp_config.use_gpu_backend, a GPU generation's
-    backend."""
+    """A model family's training kernels for the module PEAR's VeOmni engine built from VeOmni's own model code, named
+    by actor.veomni.kernels as a class path: what the family installs on any GPU and the backend of the machine's GPU
+    generation."""
 
     @classmethod
     @abstractmethod
-    def check_config(cls, engine_config: FSDPEngineConfig) -> None:
-        """Raise unless the engine config is one the GPU backend computes under, before the module is built."""
+    def check_config(cls, engine_config: PearVeOmniEngineConfig) -> None:
+        """Raise unless the engine config's fp32 settings are ones the GPU backend computes under, before the module is
+        built."""
 
     @classmethod
     @abstractmethod
     def install(
         cls, module: torch.nn.Module, fp32_residual: bool, use_fused_kernels: bool, fused_kernels_backend: str | None
     ) -> None:
-        """Apply what the family installs on any GPU to the module verl built and patched, before FSDP wraps it."""
+        """Apply what the family installs on any GPU to the module the engine built, before FSDP wraps it."""
 
     @classmethod
     @abstractmethod
-    def check_model(
-        cls,
-        module: torch.nn.Module,
-        use_remove_padding: bool,
-        use_fused_kernels: bool,
-        fused_kernels_backend: str | None,
-    ) -> None:
-        """Raise unless the module runs the paths the GPU backend replaces."""
+    def check_model(cls, use_remove_padding: bool, use_fused_kernels: bool, fused_kernels_backend: str | None) -> None:
+        """Raise unless the model's settings run the paths the GPU backend replaces."""
 
     @classmethod
     @abstractmethod

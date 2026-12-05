@@ -22,8 +22,13 @@ class LMCacheSidecar:
     """One ``lmcache server`` process bound to its GPUs' NUMA node: its start, vLLM's connector to it and its clear."""
 
     HOST = "127.0.0.1"  # the sidecar serves its own replica, on the replica's machine
+    TRANSPORT = "grpc"  # the server's transport, which the scheme of the connector's URL selects
     NUMA_HEADROOM_GB = 100  # free memory the sidecar's NUMA node must keep after the tier is pinned
     BASE_PORT = 5560  # + local replica index; the vLLM connector's port
+    PORT_ATTEMPT_N = 8  # free ports tried for the server before giving up, skipping those other users' sockets hold
+    # the fd channel socket LMCache's server binds for its port (lmcache.v1.platform.fd_channel.fd_channel_path), named
+    # here because an environment installed with NO_GPU=1 has no LMCache and imports this module too
+    FD_CHANNEL_SOCKET = "/dev/shm/lmcache_fd_{port}.sock"
     HTTP_BASE_PORT = 18080  # + local replica index; the sidecar's HTTP API (cache clear)
     MAX_WORKERS = 8  # sidecar worker threads
     PIN_TIMEOUT_S = 1800.0  # how long the sidecar may take to pin its tier
@@ -53,7 +58,7 @@ class LMCacheSidecar:
         gpus = [int(g) for g in cuda_visible_devices.split(",") if g.strip()]
         index = min(gpus) // len(gpus)  # 0 for the node's first TP group, 1 for the second: distinct ports
         # shared nodes: fixed ports collide with other users' servers
-        self.port = free_port(self.BASE_PORT + index)
+        self.port = self._server_port(self.BASE_PORT + index)
         self.http_port = free_port(self.HTTP_BASE_PORT + index)
 
     def start(self) -> None:
@@ -83,6 +88,8 @@ class LMCacheSidecar:
             str(self.port),
             "--http-port",
             str(self.http_port),
+            "--transport",
+            self.TRANSPORT,
             # no --chunk-size: LMCache's default is the least chunk, which its vLLM connector raises to a multiple of
             # the engine's KV cache block (all its groups' blocks) when the replica registers, whatever a drafter adds
             "--separate-object-groups",
@@ -126,7 +133,7 @@ class LMCacheSidecar:
             "kv_connector_module_path": self.CONNECTOR_MODULE,
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
-                "lmcache.mp.host": f"tcp://{self.HOST}",
+                "lmcache.mp.host": f"{self.TRANSPORT}://{self.HOST}",
                 "lmcache.mp.port": self.port,
                 # the next turn carries this turn's generated tokens verbatim: their chunks are stored too
                 "lmcache.mp.save_decode_cache": True,
@@ -148,6 +155,24 @@ class LMCacheSidecar:
                     )
 
                 return response.status
+
+    @classmethod
+    def _server_port(cls, preferred_port: int) -> int:
+        """A free port for the server whose fd channel socket is absent or this user's."""
+        candidate = preferred_port
+
+        for _ in range(cls.PORT_ATTEMPT_N):
+            port = free_port(candidate)
+            # LMCache names the socket by the port in a directory every user shares: another user's dead server leaves
+            # its socket behind, which this user cannot remove
+            socket_path = Path(cls.FD_CHANNEL_SOCKET.format(port=port))
+            if not socket_path.exists() or socket_path.stat().st_uid == os.getuid():
+                return port
+            candidate = 0  # the OS picks the next one
+
+        raise RuntimeError(
+            f"no port for the lmcache server in {cls.PORT_ATTEMPT_N} tries: other users hold their sockets"
+        )
 
     def _wait_pinned(self, process: subprocess.Popen, numa_node: int, log_offset: int) -> None:
         """Wait until the server's log shows its whole tier pinned, with at least NUMA_MIN_LOCAL_FRACTION on

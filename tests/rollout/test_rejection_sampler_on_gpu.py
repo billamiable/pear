@@ -11,8 +11,6 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 from vllm.v1.worker.gpu.states import RequestState
 
-from pear.rollout.top_p import ExactMaxTopP
-
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the rejection sampler's kernels need a GPU")
 
 # (target, draft, top-p): every verified row's distribution over the toy tokens and the drafts' distribution; the
@@ -207,12 +205,6 @@ class ToyVerification:
         half_degrees = torch.tensor((len(counts) - 1) / 2, dtype=torch.float64)
 
         return torch.special.gammaincc(half_degrees, statistic / 2).item()
-
-
-@pytest.fixture(scope="module", autouse=True)
-def exact_max_top_p():
-    # the rollout workers' top-p, which PearVLLMWorkerExtension installs over vLLM's
-    ExactMaxTopP.install()
 
 
 @pytest.mark.parametrize("draft_tokens", [3, 7], ids=["T4", "T8"])

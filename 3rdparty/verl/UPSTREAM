@@ -1,5 +1,5 @@
 # Sourced, not run: the upstream verl commit patches/ applies to (scripts/checkout_verl.sh,
 # scripts/export_verl_patches.sh)
 VERL_URL=https://github.com/volcengine/verl.git
-# main: [megatron] fix: preserve bucketed VLM THD lengths (#7948)
-VERL_COMMIT=8e03c039f9a70750490c93196b759b332fc029fd
+# main: [rollout, sglang] fix: propagate default EOS stop_token_ids and ignore_eos in SGLangHttpServer (#8875)
+VERL_COMMIT=8612d0292c38dbe7b104a8c783594f5c57119fa7

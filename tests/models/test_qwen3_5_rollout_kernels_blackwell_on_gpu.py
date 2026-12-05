@@ -19,7 +19,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.utils import select_common_block_size
@@ -389,7 +389,7 @@ def attention_page() -> int:
     """The tokens per page of a GB300 replica's attention kernels as vLLM derives them for Qwen3.8-27B at TP2:
     the hybrid KV cache block that holds a Gated DeltaNet state (Platform._align_hybrid_block_size from FlashInfer's
     preferred block), split into the largest page FlashInfer's kernels take (select_common_block_size)."""
-    attention_bytes = FullAttentionSpec(
+    attention_bytes = AttentionSpec(
         block_size=1, num_kv_heads=KV_HEADS, head_size=HEAD, dtype=torch.bfloat16
     ).page_size_bytes
     shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(TP, TP * H, TP * HV, K, V, CONV_WIDTH)

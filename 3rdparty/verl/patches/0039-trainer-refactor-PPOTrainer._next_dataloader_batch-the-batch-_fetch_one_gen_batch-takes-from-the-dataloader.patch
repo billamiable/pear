@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [trainer] refactor: PPOTrainer._next_dataloader_batch, the
+ batch _fetch_one_gen_batch takes from the dataloader
+
+The handling of the train dataloader's iterator (created on first use, started over when a pass ends), as a method
+of its own: a trainer that reads its dataset once replaces it and keeps _fetch_one_gen_batch's uids and
+tensordict. Nothing changes by default.
+The custom-dataloader test, which compiles the PPOTrainer methods it runs from the source, compiles
+_next_dataloader_batch too.
+---
+ .../ppo/v1/test_trainer_base_on_cpu.py        | 24 +++++++++++++++++++
+ .../dataset/test_custom_dataloader_on_cpu.py  |  1 +
+ verl/trainer/ppo/v1/trainer_base.py           | 20 +++++++++-------
+ 3 files changed, 37 insertions(+), 8 deletions(-)
+
+diff --git a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
+index 0201c3161dafc1de3cc38e212a7e3406ec3be7aa..b4ad9686c930c182cadde2a62ccdd9167537e4d4 100644
+--- a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
++++ b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
+@@ -281,6 +281,30 @@ def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured()
+     )
+ 
+ 
++def test_the_dataloader_starts_over_once_its_batches_run_out():
++    trainer = _StubTrainer.__new__(_StubTrainer)
++    # no custom_dataloader: the dataloader is verl's, which starts over
++    trainer.config = OmegaConf.create({"data": {}})
++    trainer.train_dataloader = [{"raw_prompt": ["a"]}, {"raw_prompt": ["b"]}]
++    trainer.train_dataloader_it = None
++
++    prompts = [trainer._next_dataloader_batch()["raw_prompt"] for _ in range(3)]
++
++    assert prompts == [["a"], ["b"], ["a"]]
++
++
++def test_fetch_one_gen_batch_gives_each_prompt_of_the_next_dataloader_batch_a_uid():
++    trainer = _StubTrainer.__new__(_StubTrainer)
++    # no custom_dataloader: no batch-size check of a custom dataloader's batch
++    trainer.config = OmegaConf.create({"data": {}})
++    trainer._next_dataloader_batch = lambda: {"raw_prompt": ["a", "b"]}
++
++    batch = trainer._fetch_one_gen_batch()
++
++    assert list(batch["raw_prompt"]) == ["a", "b"]
++    assert len(set(batch["uid"])) == 2
++
++
+ @pytest.mark.parametrize("score_centering", [True, False])
+ def test_update_actor_passes_score_centering_flag(score_centering):
+     trainer = _StubTrainer.__new__(_StubTrainer)
+diff --git a/tests/utils/dataset/test_custom_dataloader_on_cpu.py b/tests/utils/dataset/test_custom_dataloader_on_cpu.py
+index 9002fe63bc3250cad4d94d096315b1e7f98b146d..57d9c7f37da6c9d3baead12824eeb3a27f820b70 100644
+--- a/tests/utils/dataset/test_custom_dataloader_on_cpu.py
++++ b/tests/utils/dataset/test_custom_dataloader_on_cpu.py
+@@ -372,6 +372,7 @@ def trainer_class(replay_types):
+         "_init_dataloader",
+         "_init_builtin_dataloaders",
+         "_fetch_one_gen_batch",
++        "_next_dataloader_batch",
+         "_next_train_batch",
+         "_submit_batch_to_rollout",
+         "_prompt_tags",
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index d07e9a0856240c10e684f308d333cb5e26ca525e..7b7a5a35a8ff8489725cb07c15cec87dd80034c0 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -1638,26 +1638,30 @@ class PPOTrainer(ABC):
+ 
+     def _fetch_one_gen_batch(self) -> TensorDict:
+         """Fetch one ``gen_batch_size`` chunk from the dataloader."""
++        batch_dict = self._next_dataloader_batch()
++        if self.config.data.get("custom_dataloader") is not None:
++            fetch_size = self.config.data.get("gen_batch_size") or self.config.data.train_batch_size
++            validate_custom_batch(batch_dict, split="train", batch_size=fetch_size)
++        batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
++        return tu.get_tensordict(batch_dict)
++
++    def _next_dataloader_batch(self) -> dict:
++        """The train dataloader's next batch, from a new pass over the dataset once a pass has ended; a custom
++        dataloader owns repetition and ends the input instead."""
+         custom_loader = self.config.data.get("custom_dataloader") is not None
+         if custom_loader and self.replay_buffer.input_exhausted:
+             raise DataLoaderExhausted
+         try:
+             if self.train_dataloader_it is None:
+                 self.train_dataloader_it = iter(self.train_dataloader)
+-            batch_dict = next(self.train_dataloader_it)
++            return next(self.train_dataloader_it)
+         except StopIteration:
+             if custom_loader:
+                 self.replay_buffer.input_exhausted = True
+                 logger.info("Custom training source exhausted; the loader owns repetition.")
+                 raise DataLoaderExhausted from None
+             self.train_dataloader_it = iter(self.train_dataloader)
+-            batch_dict = next(self.train_dataloader_it)
+-
+-        if self.config.data.get("custom_dataloader") is not None:
+-            fetch_size = self.config.data.get("gen_batch_size") or self.config.data.train_batch_size
+-            validate_custom_batch(batch_dict, split="train", batch_size=fetch_size)
+-        batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
+-        return tu.get_tensordict(batch_dict)
++            return next(self.train_dataloader_it)
+ 
+     def _next_train_batch(self, num_prompts: int | None = None) -> TensorDict:
+         """Fetch and coalesce the requested number of prompts."""

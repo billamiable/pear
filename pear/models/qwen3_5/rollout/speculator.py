@@ -38,7 +38,7 @@ def _prepare_draft_steps_kernel(
     DIMS: tl.constexpr,
     REQ_BLOCK: tl.constexpr,
 ):
-    # vLLM 0.34's _prepare_decode_inputs_kernel (a program per request, then the padding) and a program more for the
+    # vLLM's _prepare_decode_inputs_kernel (a program per request, then the padding) and a program more for the
     # first draft step's M-RoPE positions: one past those the first pass sampled at, all loads before any store (the
     # gathered columns may be other requests' destinations)
     req_idx = tl.program_id(0)
@@ -105,7 +105,7 @@ def _update_draft_steps_kernel(
     ADVANCE_DRAFT_POSITIONS: tl.constexpr,
     DIMS: tl.constexpr,
 ):
-    # vLLM 0.34's _update_draft_inputs_kernel (a program per request) and the request's M-RoPE rows one past the last;
+    # vLLM's _update_draft_inputs_kernel (a program per request) and the request's M-RoPE rows one past the last;
     # after the final draft step only its token
     req_idx = tl.program_id(0)
     draft_token = tl.load(SAMPLED + req_idx)
@@ -196,7 +196,7 @@ class Qwen3_5MTPSpeculator(MTPSpeculator):
         seeds: torch.Tensor,
         dummy_run: bool = False,
     ) -> None:
-        # argmax drafts read the requests' slots, never their temperatures or seeds: vLLM 0.34's copy of the slots
+        # argmax drafts read the requests' slots, never their temperatures or seeds: vLLM's copy of the slots
         # without its copies of both (from host-backed tensors, every step)
         if not (self.use_local_argmax_reduction and self.draft_logits is None):
             super()._copy_request_inputs(num_reqs, idx_mapping, temperature, seeds, dummy_run)
@@ -251,7 +251,7 @@ class Qwen3_5MTPSpeculator(MTPSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
     ) -> None:
-        # vLLM 0.34's TargetDependentARSpeculator._decode, the draft inputs' update and the M-RoPE advance one kernel
+        # vLLM's TargetDependentARSpeculator._decode, the draft inputs' update and the M-RoPE advance one kernel
         self._prepare_eplb_forward(num_reqs)
         last_hidden_states, hidden_states = self._run_model(
             num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode
@@ -302,7 +302,7 @@ class Qwen3_5MTPSpeculator(MTPSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
     ) -> None:
-        # vLLM 0.34's TargetDependentARSpeculator._prefill without prefill context parallelism, the drafter finishing
+        # vLLM's TargetDependentARSpeculator._prefill without prefill context parallelism, the drafter finishing
         # past its attention only the rows it samples at (every row in piecewise graphs, captured per token count)
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
@@ -351,7 +351,7 @@ class Qwen3_5MTPSpeculator(MTPSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         sample_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # vLLM 0.34's TargetDependentARSpeculator._run_model on the M-RoPE positions, without prefill context
+        # vLLM's TargetDependentARSpeculator._run_model on the M-RoPE positions, without prefill context
         # parallelism (Qwen3_5MTPSpeculatorConfig.supports_pcp); Qwen3_5MTP returns its final norm's output alone
         with set_forward_context(
             attn_metadata,

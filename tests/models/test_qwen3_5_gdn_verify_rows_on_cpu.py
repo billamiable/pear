@@ -1,21 +1,16 @@
-import dataclasses
 import types
 
 import numpy as np
 import pytest
 import torch
-from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import MambaSpec
 
 from host_staged_buffer import HostStagedBuffer
 from pear.models.qwen3_5.rollout.blackwell.gdn.core import GDNCore
 from pear.models.qwen3_5.rollout.blackwell.gdn.kernels import CONV_TOKENS
 from pear.models.qwen3_5.rollout.blackwell.gdn.layer import BlackwellGDNAttention, BlackwellGDNMetadataBuilder
 from pear.models.qwen3_5.rollout.blackwell.gdn.replay import GDNVerifyCore, ReplayMetadata, ReplayState
-from pear.models.qwen3_5.rollout.gdn import RolloutGDNAttention
-from pear.models.qwen3_5.rollout.hopper.gdn import HopperGDNAttention
 
 MAX_NUM_SEQS = 8  # of the engine config the builder reads
 MAX_NUM_BATCHED_TOKENS = 512
@@ -31,10 +26,12 @@ OTHER_GROUP_OFFSET = 500  # another GDN group's slots: the first group's moved b
 
 @pytest.fixture
 def builder(monkeypatch) -> BlackwellGDNMetadataBuilder:
-    # vLLM's GDN builder reduced to what decides the builder's path: an engine with a drafter; the uploads on the host
+    # vLLM's GDN builder reduced to what decides the builder's path: an engine with a drafter, vLLM's state block per
+    # draft token; the uploads on the host
     def vllm_init(self, kv_cache_spec, layer_names, vllm_config, device):
         self.use_spec_decode = True
         self.num_spec = NUM_SPECULATIVE_TOKENS
+        self.num_speculative_blocks = NUM_SPECULATIVE_TOKENS
 
     monkeypatch.setattr(GDNAttentionMetadataBuilder, "__init__", vllm_init)
     HostStagedBuffer.install(monkeypatch)
@@ -182,15 +179,6 @@ def test_the_replay_core_scatters_the_gathered_prefill_rows_outputs_back(builder
     assert out[:, 0, 0].tolist() == [token if token in tokens else -1.0 for token in range(num_tokens)]
 
 
-def test_the_gpu_backends_gdn_layers_keep_one_state_slot_per_request(monkeypatch):
-    # vLLM's spec of a drafter's GDN layer: a state slot per draft token besides the running one
-    vllm_spec = MambaSpec(
-        shapes=((3, 8), (2, 4, 4)), dtypes=(torch.bfloat16, torch.float32), block_size=-1, num_speculative_blocks=3
-    )
-    monkeypatch.setattr(QwenGatedDeltaNetAttention, "get_kv_cache_spec", lambda self, vllm_config: vllm_spec)
-
-    # the shared layer keeps vLLM's spec; both GPU backends' layers replay a request's last verify block from one slot
-    assert "get_kv_cache_spec" not in vars(RolloutGDNAttention)
-    for layer_cls in (BlackwellGDNAttention, HopperGDNAttention):
-        spec = layer_cls.__new__(layer_cls).get_kv_cache_spec(None)
-        assert spec == dataclasses.replace(vllm_spec, num_speculative_blocks=0)
+def test_the_gdn_builders_gather_the_layers_one_state_slot_per_request(builder):
+    # the layers' KV cache config holds no state block per draft token: vLLM's block-table gather takes none either
+    assert builder.num_speculative_blocks == 0

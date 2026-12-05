@@ -4,11 +4,14 @@
 # and its actor's on the GPU (MODEL_ROLLOUT_ARGS, MODEL_TRAINING_ARGS), a plain vLLM server's (MODEL_SERVER_ARGS), the
 # modules verl imports for it (MODEL_MODULES), the sizes its own arithmetic needs (GPUS_PER_NODE, TP and
 # SESSIONS_PER_REPLICA; a TP or SESSIONS_PER_REPLICA the recipe set wins) and model_image_tokens. Its replicas decode
-# speculatively when the recipe's SPECULATIVE_TOKENS is above 0.
+# speculatively when the recipe's SPECULATIVE_TOKENS is above 0. Its actor trains on verl's VeOmni engine,
+# on VeOmni's model code with the family's kernels.
 
 # the base model on the Hugging Face Hub and its revision, which scripts/download_model.sh downloads
 MODEL_REPO=Qwen/Qwen3.8-27B
 MODEL_REVISION=1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0
+# the weights unless the recipe set MODEL: the base model as scripts/download_model.sh downloads it
+MODEL=${MODEL:-$WORK_DIR/models/${MODEL_REPO##*/}}
 # the model's answer parser, registered under rollout.multi_turn.format
 MODEL_MODULES=pear.models.qwen3_5.tool_parser
 # sessions a replica keeps generating, refilled as groups finish
@@ -78,14 +81,20 @@ case "$GPU" in
     ;;
 esac
 
-# Speculative decoding in the replicas with the model's MTP layer, frozen, proposing SPECULATIVE_TOKENS tokens a step:
-# verl's MTP rollout keys of the model switch it on and give vLLM's speculative_config the family's method, which drafts
-# on the model's M-RoPE positions. The actor keeps no MTP layer (mtp.enable stays off), so no weight sync reaches the
-# drafter, whose config and weights are DRAFT_MODEL's: the base model's unless the recipe set it, as a model exported
-# from a checkpoint has no MTP layer.
+# The actor's engine keys of the layout above: one FSDP shard group of SP ranks per machine, the machines replicas of
+# it. VeOmni's fsdp_size counts the shard group without its sequence-parallel ranks.
+ACTOR_ENGINE_CONFIG=actor_rollout_ref.actor.veomni
+ACTOR_ENGINE_ARGS=(
+  "$ACTOR_ENGINE_CONFIG".ulysses_parallel_size="$SP"
+  "$ACTOR_ENGINE_CONFIG".fsdp_size=$((FSDP_SIZE / SP))
+)
+
+# Speculative decoding in the replicas with the model's MTP layer, frozen, proposing SPECULATIVE_TOKENS tokens a step on
+# the model's M-RoPE positions (verl's MTP rollout keys, the family's method). The actor keeps no MTP layer (mtp.enable
+# stays off) and syncs no weights to it: the drafter is DRAFT_MODEL's, the base model's unless the recipe set it.
 SPECULATIVE_ARGS=()
 if ((${SPECULATIVE_TOKENS:-0} > 0)); then
-  DRAFT_MODEL=${DRAFT_MODEL:-$WORK_DIR/models/Qwen3.8-27B}
+  DRAFT_MODEL=${DRAFT_MODEL:-$WORK_DIR/models/${MODEL_REPO##*/}}
   SPECULATIVE_ARGS=(
     actor_rollout_ref.model.mtp.enable_rollout=true
     actor_rollout_ref.model.mtp.method=pear_mtp
@@ -95,9 +104,9 @@ if ((${SPECULATIVE_TOKENS:-0} > 0)); then
 fi
 
 MODEL_ARGS=(
-  # the Qwen3.5 family's own config (pear/models/qwen3_5/config.yaml): its training kernels and its rollout
-  # kernels, with their GPU backends for Blackwell and Hopper, and what stays in fp32. The training kernels' GPU
-  # backend or the rollout kernels off: actor.fsdp_config.use_gpu_backend=false or rollout.kernels=null
+  # the Qwen3.5 family's own config (pear/models/qwen3_5/config.yaml): its training and rollout kernels, with their
+  # GPU backends, and what stays in fp32. Off: rollout.kernels=null, and actor.veomni's kernels=null and
+  # fp32_residual=false
   +qwen3_5=config
   actor_rollout_ref.model.path="$MODEL"
   actor_rollout_ref.model.trust_remote_code=True
@@ -120,16 +129,15 @@ MODEL_TRAINING_ARGS=(
   # Liger's SwiGLU in the actor's step; the norms are the family's own
   actor_rollout_ref.model.use_liger=true
   "${ACTIVATION_OFFLOAD_ARGS[@]}"
-  actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size="$SP"
-  actor_rollout_ref.actor.fsdp_config.fsdp_size="$FSDP_SIZE"
+  "${ACTOR_ENGINE_ARGS[@]}"
   actor_rollout_ref.actor.ppo_max_token_len_per_gpu="$TOK_PER_GPU"
   actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu="$TOK_PER_GPU"
   # the AdamW moments stay on the host and come onto the GPU for optimizer.step() only, the parameters stay on it.
   # GB300: resident they add to the update peak past the GPU's memory with the score-centering backward. H100: the
   # kernels' streamed AdamW under optimizer_offload_step
-  actor_rollout_ref.actor.fsdp_config.param_offload=False
-  actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
-  actor_rollout_ref.actor.fsdp_config.optimizer_offload_step=True
+  "$ACTOR_ENGINE_CONFIG".param_offload=False
+  "$ACTOR_ENGINE_CONFIG".optimizer_offload=True
+  "$ACTOR_ENGINE_CONFIG".optimizer_offload_step=True
   "+transfer_queue.backend.SimpleStorage.required_node_resource=$TQ_NODE_RESOURCE"
 )
 

@@ -70,7 +70,8 @@ def hopper_model_state(model) -> HopperRolloutModelState:
         mm_pruner=None,
         prompt_embeds_state=None,
         num_accepted_tokens_gpu=torch.ones(MAX_NUM_REQS, dtype=torch.int32, device=DEVICE),
-        _align_mode=False,
+        prefix_caching=False,
+        mm_prefix_ranges=None,  # Qwen3.5 attends causally over its media
         replay_state=None,
     )
 
@@ -83,14 +84,12 @@ def step_positions(rope_state: RopeState, req_index: int, prefill_len: int, star
     num_tokens = prefill_len - start + DECODE_TOKENS
     prefill_lens = torch.zeros(MAX_NUM_REQS, dtype=torch.int32, device=DEVICE)
     prefill_lens[req_index] = prefill_len
-    num_computed = torch.zeros(MAX_NUM_REQS, dtype=torch.int32, device=DEVICE)
-    num_computed[req_index] = start
 
     rope_state.prepare_positions(
         torch.tensor([req_index], dtype=torch.int32, device=DEVICE),
         torch.tensor([0, num_tokens], dtype=torch.int32, device=DEVICE),
         prefill_lens,
-        num_computed,
+        torch.arange(start, start + num_tokens, device=DEVICE),  # the step's tokens' positions in the sequence
     )
 
     return rope_state.get_positions(num_tokens).cpu()

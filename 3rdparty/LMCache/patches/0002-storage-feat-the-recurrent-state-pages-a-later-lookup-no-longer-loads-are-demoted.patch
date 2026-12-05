@@ -33,6 +33,10 @@ What the port takes and changes:
   allocator, and also covers _superseded_cells, usable_key_indices and end_session with a group stored once, and a
   prefix prefetch through PrefetchController on a CPU DramL1Manager whose LRU must then hand out the superseded pages
   first.
+- On v0.5.9, end_session's keys go chunk-major through v0.5.9's module-level _chunk_major_object_keys
+  (#7055), which flattens the same per-group rows. The patch's method, which also returns each group's
+  window and kv-rank count, is _object_keys_with_windows, so that it does not shadow that function, and it
+  returns no keys for a session without a full chunk, as that function takes none.
 ---
  lmcache/v1/distributed/eviction.py            |   9 +
  lmcache/v1/distributed/eviction_policy/lru.py |  20 ++
@@ -40,9 +44,9 @@ What the port takes and changes:
  lmcache/v1/distributed/l1_manager/base.py     |   8 +
  .../prefetch_controller.py                    |  37 +++
  lmcache/v1/distributed/storage_manager.py     |   5 +
- lmcache/v1/multiprocess/modules/lookup.py     |  78 ++++-
+ lmcache/v1/multiprocess/modules/lookup.py     |  74 ++++-
  .../test_superseded_page_demotion.py          | 303 ++++++++++++++++++
- 8 files changed, 467 insertions(+), 3 deletions(-)
+ 8 files changed, 463 insertions(+), 3 deletions(-)
  create mode 100644 tests/v1/distributed/test_superseded_page_demotion.py
 
 diff --git a/lmcache/v1/distributed/eviction.py b/lmcache/v1/distributed/eviction.py
@@ -132,7 +136,7 @@ index 5ac1e811b8f4c16d3cf90cb586b0120a0fd53189..6f1d56c6624911f1076385295e312fae
      def get_eviction_actions(
          self,
 diff --git a/lmcache/v1/distributed/internal_api.py b/lmcache/v1/distributed/internal_api.py
-index ca11d37e110e33453a84782d65b4188578f1f113..8b66cda4de53311be91e6c20a2331a080dac7cff 100644
+index 10b1f7aa05ac4e30a44e6345b529b3f8324304f6..69ef99790f21539fd470bb0bd77b8a5ac5026f37 100644
 --- a/lmcache/v1/distributed/internal_api.py
 +++ b/lmcache/v1/distributed/internal_api.py
 @@ -136,6 +136,12 @@ class L1ManagerListener(EventListener):
@@ -148,7 +152,7 @@ index ca11d37e110e33453a84782d65b4188578f1f113..8b66cda4de53311be91e6c20a2331a08
      @abstractmethod
      def on_l1_keys_accessed(self, keys: list[ObjectKey]):
          """
-@@ -334,6 +340,10 @@ class L1ManagerInterface(Protocol):
+@@ -341,6 +347,10 @@ class L1ManagerInterface(Protocol):
          """Record an access to the keys; takes no lock."""
          ...
  
@@ -160,10 +164,10 @@ index ca11d37e110e33453a84782d65b4188578f1f113..8b66cda4de53311be91e6c20a2331a08
          """Drop every object this L1 is allowed to drop."""
          ...
 diff --git a/lmcache/v1/distributed/l1_manager/base.py b/lmcache/v1/distributed/l1_manager/base.py
-index c900b67dd34cfff1dd325080a7dafc91d1181fe0..2f0e945ff8b6b1cb461a719305ad6bbc2a8ec208 100644
+index c382fe9c8738ddd5c9d4bc415afc647507ff18ea..dc2222df628717ecf3437a1fe3f8fd9caecf9908 100644
 --- a/lmcache/v1/distributed/l1_manager/base.py
 +++ b/lmcache/v1/distributed/l1_manager/base.py
-@@ -873,6 +873,14 @@ class BaseL1Manager(L1ManagerInterface):
+@@ -893,6 +893,14 @@ class BaseL1Manager(L1ManagerInterface):
                  )
              )
  
@@ -179,10 +183,10 @@ index c900b67dd34cfff1dd325080a7dafc91d1181fe0..2f0e945ff8b6b1cb461a719305ad6bbc
      def clear(self, force: bool = False) -> None:
          """Clear objects from L1 cache.
 diff --git a/lmcache/v1/distributed/storage_controllers/prefetch_controller.py b/lmcache/v1/distributed/storage_controllers/prefetch_controller.py
-index dbcd09e29eb6faf7fc6109705fab832fc1633a8d..61c4b8a31a6b962252203024758ed92d8165bb53 100644
+index 946ff33877024debf042346058f6cf6cd2bc5fcb..58b714cee481005f679af3935fd5f02145510fcd 100644
 --- a/lmcache/v1/distributed/storage_controllers/prefetch_controller.py
 +++ b/lmcache/v1/distributed/storage_controllers/prefetch_controller.py
-@@ -397,6 +397,32 @@ def _needs_l2_lookup(
+@@ -430,6 +430,32 @@ def _needs_l2_lookup(
      return hit_length < num_chunks
  
  
@@ -215,7 +219,7 @@ index dbcd09e29eb6faf7fc6109705fab832fc1633a8d..61c4b8a31a6b962252203024758ed92d
  # Class definitions
  
  
-@@ -1283,12 +1309,23 @@ class PrefetchController(StorageControllerInterface):
+@@ -1425,12 +1451,23 @@ class PrefetchController(StorageControllerInterface):
              fetching_policy=request.fetching_policy,
          )
  
@@ -240,10 +244,10 @@ index dbcd09e29eb6faf7fc6109705fab832fc1633a8d..61c4b8a31a6b962252203024758ed92d
              keys = _gather_keys(request.key_groups, cells)
              if keys:
 diff --git a/lmcache/v1/distributed/storage_manager.py b/lmcache/v1/distributed/storage_manager.py
-index 502f3f16d8b40918faaaae168e805f7d8bf0397b..f9ad83680c15f2482db1b9407d111468aa88a12c 100644
+index ecf220c34d25addfa6f4851c5ced16955436d389..555bcf028aa25c491af435827874d9dab6168a10 100644
 --- a/lmcache/v1/distributed/storage_manager.py
 +++ b/lmcache/v1/distributed/storage_manager.py
-@@ -653,6 +653,11 @@ class StorageManager:
+@@ -706,6 +706,11 @@ class StorageManager:
          for _adapter_id, _desc, adapter in self._snapshot_adapters():
              adapter.submit_touch(keys)
  
@@ -256,7 +260,7 @@ index 502f3f16d8b40918faaaae168e805f7d8bf0397b..f9ad83680c15f2482db1b9407d111468
          self, keys: list[ObjectKey], force: bool = False
      ) -> tuple[int, int]:
 diff --git a/lmcache/v1/multiprocess/modules/lookup.py b/lmcache/v1/multiprocess/modules/lookup.py
-index 58a4e5ef566d7789dd41707771ab3b0f22c3ba6f..bd82b40eb36cc5b06fa5ee357c3485109ec555a5 100644
+index 867fda3eb4e7266ff144c48949cc600f04958bb3..bd820041e076e27a95e1dadcf72e1e24722ea4c2 100644
 --- a/lmcache/v1/multiprocess/modules/lookup.py
 +++ b/lmcache/v1/multiprocess/modules/lookup.py
 @@ -2,6 +2,7 @@
@@ -267,8 +271,8 @@ index 58a4e5ef566d7789dd41707771ab3b0f22c3ba6f..bd82b40eb36cc5b06fa5ee357c348510
  from dataclasses import dataclass, replace
  from functools import partial
  import threading
-@@ -47,6 +48,32 @@ logger = init_logger(__name__)
- _DEFAULT_LOAD_POLICY = DefaultKVLoadPolicy({})
+@@ -132,6 +133,32 @@ def _chunk_major_object_keys(
+     ]
  
  
 +def usable_key_indices(
@@ -300,13 +304,13 @@ index 58a4e5ef566d7789dd41707771ab3b0f22c3ba6f..bd82b40eb36cc5b06fa5ee357c348510
  def resolve_prefetched_obj_keys(
      ctx: MPCacheServerContext,
      key: IPCCacheServerKey,
-@@ -617,17 +644,62 @@ class LookupModule(DiscoverableModule):
+@@ -783,17 +810,58 @@ class LookupModule(DiscoverableModule):
              return
  
          chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
 -        obj_keys = self._all_object_keys(session.lookup_ipc_key, chunk_hashes)
 -        # unified touch of all keys, which include retrieved and stored keys
-+        obj_keys, group_windows, group_ranks = self._chunk_major_object_keys(
++        obj_keys, group_windows, group_ranks = self._object_keys_with_windows(
 +            session.lookup_ipc_key, chunk_hashes
 +        )
 +        # unified touch of the keys a later lookup can still use, retrieved and
@@ -331,7 +335,7 @@ index 58a4e5ef566d7789dd41707771ab3b0f22c3ba6f..bd82b40eb36cc5b06fa5ee357c348510
      # Internal helpers
      # -----------------------------------------------------------------
  
-+    def _chunk_major_object_keys(
++    def _object_keys_with_windows(
 +        self,
 +        key: IPCCacheServerKey,
 +        chunk_hashes: list[bytes],
@@ -350,18 +354,14 @@ index 58a4e5ef566d7789dd41707771ab3b0f22c3ba6f..bd82b40eb36cc5b06fa5ee357c348510
 +            list(range(attn_desc.num_object_groups)),
 +            shard_replication_desc,
 +        )
++        windows = list(attn_desc.num_chunks_in_sw)
++        num_chunks = len(chunk_hashes)
++        if not num_chunks:
++            return [], windows, [0] * len(keys_by_group)
 +        # Each per-group list is chunk-major / rank-minor; a replicated group
 +        # has fewer kv ranks per chunk than a per-rank one.
-+        num_chunks = len(chunk_hashes)
-+        group_ranks = [
-+            len(group_keys) // num_chunks if num_chunks else 0
-+            for group_keys in keys_by_group
-+        ]
-+        obj_keys: list[ObjectKey] = []
-+        for chunk_idx in range(num_chunks):
-+            for group_keys, ranks in zip(keys_by_group, group_ranks, strict=True):
-+                obj_keys.extend(group_keys[chunk_idx * ranks : (chunk_idx + 1) * ranks])
-+        return obj_keys, list(attn_desc.num_chunks_in_sw), group_ranks
++        group_ranks = [len(group_keys) // num_chunks for group_keys in keys_by_group]
++        return _chunk_major_object_keys(keys_by_group, num_chunks), windows, group_ranks
 +
      def _all_object_keys(
          self,

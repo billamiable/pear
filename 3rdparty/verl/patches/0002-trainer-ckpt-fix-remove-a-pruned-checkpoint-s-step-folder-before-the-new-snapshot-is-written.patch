@@ -7,16 +7,21 @@ Subject: [PATCH] [trainer, ckpt] fix: remove a pruned checkpoint's step folder
 Pruning an actor checkpoint left its global_step folder behind, with data.pt and the TransferQueue
 snapshot. _save_checkpoint now removes these folders after the actor and critic saves and before it
 writes the new step's data.pt and snapshot, so a pruned step's snapshot never sits next to the new one.
+The custom-dataloader test, which compiles the PPOTrainer methods it runs from the source, compiles
+_remove_pruned_step_folders too, with the re and shutil it uses.
 ---
- ...heckpoint_retention_after_resume_on_cpu.py | 59 +++++++++++++++++++
+ ...heckpoint_retention_after_resume_on_cpu.py | 61 +++++++++++++++++++
+ .../dataset/test_custom_dataloader_on_cpu.py  |  5 ++
  verl/trainer/ppo/v1/trainer_base.py           | 16 +++++
- 2 files changed, 75 insertions(+)
+ 3 files changed, 82 insertions(+)
 
 diff --git a/tests/trainer/ppo/v1/test_checkpoint_retention_after_resume_on_cpu.py b/tests/trainer/ppo/v1/test_checkpoint_retention_after_resume_on_cpu.py
-index 7bc5d60000fb381865498f6012ea3b118ca30a25..1167d0ebb2052dbc8c0f05ce5d6079279e8d4a95 100644
+index 086d36477ea1abe912c7b1afb16801514f628f9f..44846a35b4e292cc6aa115cf3bd3f08ce5dbb96d 100644
 --- a/tests/trainer/ppo/v1/test_checkpoint_retention_after_resume_on_cpu.py
 +++ b/tests/trainer/ppo/v1/test_checkpoint_retention_after_resume_on_cpu.py
-@@ -1,7 +1,12 @@
+@@ -13,9 +13,14 @@
+ # limitations under the License.
+ 
  import os
 +import shutil
 +import types
@@ -29,7 +34,7 @@ index 7bc5d60000fb381865498f6012ea3b118ca30a25..1167d0ebb2052dbc8c0f05ce5d607927
  from verl.utils.checkpoint.checkpoint_manager import BaseCheckpointManager
  
  
-@@ -41,3 +46,57 @@ def test_a_run_started_from_another_run_s_checkpoint_registers_none_of_that_run_
+@@ -55,3 +60,59 @@ def test_a_run_started_from_another_run_s_checkpoint_registers_none_of_that_run_
  def test_resume_ignores_paths_outside_the_step_layout(tmp_path, manager):
      manager.register_existing_checkpoints(os.path.join(tmp_path, "somewhere", "actor"))
      assert manager.previous_saved_paths == []
@@ -66,6 +71,8 @@ index 7bc5d60000fb381865498f6012ea3b118ca30a25..1167d0ebb2052dbc8c0f05ce5d607927
 +        {
 +            "trainer": {"default_local_dir": str(tmp_path), "default_hdfs_dir": None, "max_actor_ckpt_to_keep": 2},
 +            "actor_rollout_ref": {"actor": {"checkpoint": {}}},
++            # _save_checkpoint reads data.custom_dataloader: none here
++            "data": {},
 +        }
 +    )
 +    trainer.global_steps = 6
@@ -87,8 +94,38 @@ index 7bc5d60000fb381865498f6012ea3b118ca30a25..1167d0ebb2052dbc8c0f05ce5d607927
 +    make_step(6)
 +    PPOTrainer._remove_pruned_step_folders(str(tmp_path), 6)
 +    assert sorted(os.listdir(tmp_path)) == ["global_step_5", "global_step_6"]
+diff --git a/tests/utils/dataset/test_custom_dataloader_on_cpu.py b/tests/utils/dataset/test_custom_dataloader_on_cpu.py
+index be10ecdcd3fbb115795dcebad7e38419bf97309b..8c93db9c1f2c9d18f61952471542cdd35c47ad3c 100644
+--- a/tests/utils/dataset/test_custom_dataloader_on_cpu.py
++++ b/tests/utils/dataset/test_custom_dataloader_on_cpu.py
+@@ -20,6 +20,8 @@ import importlib.util
+ import logging
+ import math
+ import os
++import re
++import shutil
+ import sys
+ import uuid
+ from collections import Counter, defaultdict
+@@ -383,6 +385,7 @@ def trainer_class(replay_types):
+         "init",
+         "step",
+         "_load_checkpoint",
++        "_remove_pruned_step_folders",
+         "_save_checkpoint",
+     }
+     methods = [node for node in trainer.body if isinstance(node, ast.FunctionDef) and node.name in names]
+@@ -401,6 +404,8 @@ def trainer_class(replay_types):
+         "uuid": uuid,
+         "math": math,
+         "os": os,
++        "re": re,
++        "shutil": shutil,
+         "torch": torch,
+         "find_latest_ckpt_path": Mock(return_value=None),
+         "Role": SimpleNamespace(Critic="critic"),
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index ed3412b5980030d04bb86b5345fa5a9adce03cf9..28b6b6bb751336812eb07035dac78061484c73ee 100644
+index 5b23de351fa233f0b08c4065526d431e6888f2d7..8629181b7e95b26cd0ea7791d418ec56089b0176 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
 @@ -16,6 +16,8 @@ import json
@@ -100,7 +137,7 @@ index ed3412b5980030d04bb86b5345fa5a9adce03cf9..28b6b6bb751336812eb07035dac78061
  import uuid
  from abc import ABC, abstractmethod
  from collections import defaultdict
-@@ -945,6 +947,16 @@ class PPOTrainer(ABC):
+@@ -1035,6 +1037,16 @@ class PPOTrainer(ABC):
          )
          return len(inflight_uids)
  
@@ -117,7 +154,7 @@ index ed3412b5980030d04bb86b5345fa5a9adce03cf9..28b6b6bb751336812eb07035dac78061
      def _save_checkpoint(self):
          """Save actor, critic, and dataloader checkpoints to local (and optionally remote) storage."""
          from verl.utils.fs import local_mkdir_safe
-@@ -993,6 +1005,10 @@ class PPOTrainer(ABC):
+@@ -1083,6 +1095,10 @@ class PPOTrainer(ABC):
                  critic_local_path, critic_remote_path, self.global_steps, max_ckpt_to_keep=max_critic_ckpt_to_keep
              )
  

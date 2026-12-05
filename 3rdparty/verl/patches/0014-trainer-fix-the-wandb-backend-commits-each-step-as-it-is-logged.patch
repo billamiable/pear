@@ -45,10 +45,10 @@ index fd36d196dea3bcdebd750d8a9036f54912c23817..adc557cea19bd16588261fdabc05a662
 +    assert calls[1][1] == {"data": {"a": 1.0}, "step": 3, "commit": True}
 +    assert calls[2][1] == {"exit_code": 0}
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index 0c34da8f05a91bb454e298e2ddedaabe4af9f889..b7f0c24839a2aff86f09174123f67c1b7a8b94a4 100644
+index 5a0c29db328a0214869fdfe870394ee74f4057a2..6a57c492df7f0e5010625e3189eda716979b1502 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
-@@ -524,11 +524,12 @@ class PPOTrainer(ABC):
+@@ -564,11 +564,12 @@ class PPOTrainer(ABC):
              tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
  
              dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
@@ -63,10 +63,10 @@ index 0c34da8f05a91bb454e298e2ddedaabe4af9f889..b7f0c24839a2aff86f09174123f67c1b
              self.global_steps += 1
              SkipManager.set_step(self.global_steps)
 diff --git a/verl/utils/tracking.py b/verl/utils/tracking.py
-index 3107f50b307b0ad711b1aaa2ed51bed3513d553d..58ade738d339655948e4fc9279909a67e74a3f10 100644
+index 1c0918959a82eebc0819bdb7e665385722277a79..90f63598fc41feda3ea991252276e86e9fc71bdf 100644
 --- a/verl/utils/tracking.py
 +++ b/verl/utils/tracking.py
-@@ -83,7 +83,8 @@ class Tracking:
+@@ -84,7 +84,8 @@ class Tracking:
                  settings = wandb.Settings(https_proxy=config["trainer"]["wandb_proxy"])
              entity = os.environ.get("WANDB_ENTITY", None)
              wandb.init(project=project_name, name=experiment_name, entity=entity, config=config, settings=settings)

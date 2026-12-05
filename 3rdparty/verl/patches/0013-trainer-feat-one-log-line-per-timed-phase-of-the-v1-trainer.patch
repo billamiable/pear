@@ -11,7 +11,7 @@ reader of the trainer's log can tell which phase a step is in.
  1 file changed, 12 insertions(+), 1 deletion(-)
 
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index 3056a9d3efb97eceb5cde5c0ffd29739c9f40187..0c34da8f05a91bb454e298e2ddedaabe4af9f889 100644
+index deae954cf6ed8b3fb13a90bb08dd3d5e11685f48..5a0c29db328a0214869fdfe870394ee74f4057a2 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
 @@ -22,6 +22,7 @@ import uuid
@@ -22,16 +22,16 @@ index 3056a9d3efb97eceb5cde5c0ffd29739c9f40187..0c34da8f05a91bb454e298e2ddedaabe
  from functools import partial
  from pprint import pprint
  from typing import Any, Optional
-@@ -79,7 +80,7 @@ from verl.utils import tensordict_utils as tu
- from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
- from verl.utils.config import omega_conf_to_dataclass
+@@ -86,7 +87,7 @@ from verl.utils.dataset.dataloader import (
+     validate_custom_batch,
+ )
  from verl.utils.dataset.rl_dataset import collate_fn
 -from verl.utils.debug import marked_timer
 +from verl.utils.debug import marked_timer as _marked_timer
  from verl.utils.debug.metrics import calculate_debug_metrics
  from verl.utils.import_utils import load_extern_type
  from verl.utils.metric import reduce_metrics
-@@ -101,6 +102,16 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
+@@ -109,6 +110,16 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
  
  
  logger = logging.getLogger(__name__)

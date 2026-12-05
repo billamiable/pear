@@ -20,12 +20,12 @@ INDEX_ARGS=()
 case "$ENVIRONMENT" in
   verl)
     PYTHON_VERSION=$VERL_PYTHON_VERSION
-    INDEX_ARGS=(--torch-backend "$CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL"
-      --index "$FLASHINFER_JIT_CACHE_INDEX_URL")
+    INDEX_ARGS=(--torch-backend "$VERL_CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL"
+      --index "$FLASHINFER_JIT_CACHE_INDEX_URL" --index "$VLLM_WHEELS_INDEX_URL")
     ;;
   server)
     PYTHON_VERSION=$SERVER_PYTHON_VERSION
-    INDEX_ARGS=(--torch-backend "$CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL")
+    INDEX_ARGS=(--torch-backend "$SERVER_CUDA_TAG" --find-links "$FLASHINFER_CUBIN_WHEELS_URL")
     ;;
   libero)
     ENVIRONMENT_DIR=$SIM_ENVIRONMENT_DIR

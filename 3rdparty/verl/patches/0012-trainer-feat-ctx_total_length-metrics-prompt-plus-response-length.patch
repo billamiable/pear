@@ -11,10 +11,10 @@ response length, the context held per trajectory.
  1 file changed, 3 insertions(+)
 
 diff --git a/verl/trainer/ppo/metric_utils.py b/verl/trainer/ppo/metric_utils.py
-index 3de61d360c644a8e982633b6832262fd7ea8df2f..57dbbf41b0c20b5119af6c15f723b6d1e2a6aeca 100644
+index cffe19107c0a95b1bb3d4c4ed0358a1df6a082ef..2201ead3087ed425788752352a35386bb0f47d25 100644
 --- a/verl/trainer/ppo/metric_utils.py
 +++ b/verl/trainer/ppo/metric_utils.py
-@@ -590,6 +590,9 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
+@@ -592,6 +592,9 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
          "prompt_length/max": torch.max(prompt_length).detach().item(),
          "prompt_length/min": torch.min(prompt_length).detach().item(),
          "prompt_length/clip_ratio": torch.mean(torch.eq(prompt_length, max_prompt_length).float()).detach().item(),

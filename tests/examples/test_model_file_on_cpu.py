@@ -60,6 +60,15 @@ def test_every_argument_array_is_filled_and_no_key_comes_twice(gpu):
     assert len(counts) == len(arrays) and "0" not in counts
 
 
+@pytest.mark.parametrize(("gpu", "sp"), [("gb300", 4), ("h100", 8)])
+def test_the_actor_trains_on_the_veomni_engine_on_every_gpu(gpu, sp):
+    arguments = sourced(gpu, 'printf "%s\\n" "${MODEL_TRAINING_ARGS[@]}"').stdout.splitlines()
+
+    # one shard group of SP ranks per machine: VeOmni's fsdp_size counts it without them
+    assert f"actor_rollout_ref.actor.veomni.ulysses_parallel_size={sp}" in arguments
+    assert "actor_rollout_ref.actor.veomni.fsdp_size=1" in arguments
+
+
 def test_an_unknown_gpu_ends_the_recipe():
     process = sourced("a100", "echo not reached")
 
@@ -104,3 +113,10 @@ def test_the_drafter_s_weights_the_recipe_set_win():
     arguments = sourced("gb300", ROLLOUT_ARGUMENTS, settings).stdout.splitlines()
 
     assert f"+{SPECULATIVE_CONFIG}={{model: /draft}}" in arguments
+
+
+def test_the_weights_default_to_the_base_model_s_download():
+    # a recipe that leaves MODEL empty: the directory scripts/download_model.sh downloads the base model to
+    process = sourced("gb300", 'echo "$MODEL"', "MODEL= WORK_DIR=/work")
+
+    assert process.stdout.strip() == "/work/models/Qwen3.8-27B"

@@ -37,10 +37,10 @@ index 4e3f5bf99daac8feb572efc7f9f1ac0b4b1ec19b..96755da7e5ab13649cd7fa0aec0154bb
 +    assert buffer("drop").is_stale(global_steps=10, prompt_global_steps=5)
 +    assert not buffer("wait").is_stale(global_steps=10, prompt_global_steps=1)
 diff --git a/verl/trainer/ppo/v1/replay_buffer.py b/verl/trainer/ppo/v1/replay_buffer.py
-index 08e05ec488225b8b60a339e732f0b1d7edad88d8..da3b560fcfe2e08a4e21f3c397ec00a705fd7fba 100644
+index f36f524dbf61b72f586ee39df55b769eff0992cc..1886a6bf77a44831c69d767965a16bc5f95c742f 100644
 --- a/verl/trainer/ppo/v1/replay_buffer.py
 +++ b/verl/trainer/ppo/v1/replay_buffer.py
-@@ -517,15 +517,21 @@ class ReplayBufferAsync(ReplayBuffer):
+@@ -520,15 +520,21 @@ class ReplayBufferAsync(ReplayBuffer):
      def _validate_mode_config(self) -> None:
          pass
  

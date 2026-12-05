@@ -49,9 +49,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/training-env
-      # without the robot station's directory, whose conftest imports the station's packages, the model server's test,
-      # which imports the server environment's vLLM, and the Claude Code session service's, whose tests import the
+      # without the robot station's directory, whose conftest imports the station's packages, the model server's tests,
+      # which import the server environment's vLLM, and the Claude Code session service's, whose tests import the
       # Agent SDK: station.yml, server.yml and claude_code.yml run them
       - run: >-
           $PEAR_PYTHON -m pytest tests --ignore=tests/deploy/station --ignore=tests/deploy/test_deploy_server_on_cpu.py
+          --ignore=tests/models/test_qwen3_5_deploy_kernels_on_cpu.py
           --ignore=tests/deploy/harness/claude_code --ignore-glob='*_on_gpu.py' -m "not integration"

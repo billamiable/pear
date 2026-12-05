@@ -40,7 +40,7 @@ class Qwen3_5RolloutKernels(RolloutKernels):
             ModelRegistry.register_model(VllmGpuBackend.ARCHITECTURE, gpu_backend.model_cls)
             if gpu_backend.draft_model_cls is not None:
                 ModelRegistry.register_model(cls.DRAFT_ARCHITECTURE, gpu_backend.draft_model_cls)
-            # vLLM 0.34's registry of speculative methods, which the model server's older vLLM lacks
+            # vLLM's registry of speculative methods, which the model server's older vLLM lacks
             from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
 
             register_speculative_method(cls.SPECULATIVE_METHOD, cls.SPECULATOR_CONFIG)

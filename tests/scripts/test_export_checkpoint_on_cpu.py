@@ -12,10 +12,11 @@ LAUNCHES = ("20260101T000000Z", "20260102T000000Z")  # of the run, by their star
 PYTHON = """#!/bin/bash
 echo "PYTHONPATH=$PYTHONPATH $*" >> "$COMMANDS_PATH"
 """
-# PEAR's model merger on the tree's pear and verl: the run's config, then verl's merge of the checkpoint's actor
+# PEAR's model merger on the tree's pear and verl: the run's config (and a base model given), then verl's merge of the
+# checkpoint's actor
 MERGER_COMMAND = (
-    f"PYTHONPATH={REPO}:{REPO}/3rdparty/verl/src -m pear.utils.model_merger --config {{config_path}} merge "
-    "--backend fsdp --trust-remote-code --local_dir {checkpoint_dir}/actor --target_dir {model_dir}"
+    f"PYTHONPATH={REPO}:{REPO}/3rdparty/verl/src -m pear.utils.model_merger --config {{config_path}}{{base_model}} "
+    "merge --trust-remote-code --local_dir {checkpoint_dir}/actor --target_dir {model_dir}"
 )
 
 
@@ -65,7 +66,9 @@ def test_a_checkpoint_is_merged_with_the_config_of_its_run_s_latest_launch(expor
     # as the script finds it, from the checkpoint
     config_path = f"{checkpoint_dir}/../../hydra/{LAUNCHES[-1]}/.hydra/config.yaml"
     assert commands == [
-        MERGER_COMMAND.format(config_path=config_path, checkpoint_dir=checkpoint_dir, model_dir=tmp_path / "model")
+        MERGER_COMMAND.format(
+            config_path=config_path, base_model="", checkpoint_dir=checkpoint_dir, model_dir=tmp_path / "model"
+        )
     ]
 
 
@@ -78,7 +81,9 @@ def test_a_checkpoint_outside_its_run_directory_is_merged_with_the_config_named(
 
     assert process.returncode == 0, process.stdout + process.stderr
     assert commands == [
-        MERGER_COMMAND.format(config_path=config_path, checkpoint_dir=checkpoint_dir, model_dir=tmp_path / "model")
+        MERGER_COMMAND.format(
+            config_path=config_path, base_model="", checkpoint_dir=checkpoint_dir, model_dir=tmp_path / "model"
+        )
     ]
 
 
@@ -95,3 +100,21 @@ def test_a_checkpoint_without_its_run_s_config_is_not_merged(named_config, expor
         f"no config of the checkpoint's run at {sought_path}: name the run's config as RUN_CONFIG\n"
     )
     assert commands == []
+
+
+def test_a_veomni_run_s_base_model_given_goes_to_the_merger(export, run_dir, tmp_path):
+    checkpoint_dir = run_dir / "ckpt/global_step_3"
+    base_model = tmp_path / "raid/Qwen3.8-27B"
+
+    process, commands = export(checkpoint_dir, BASE_MODEL=str(base_model))
+
+    assert process.returncode == 0, process.stdout + process.stderr
+    config_path = f"{checkpoint_dir}/../../hydra/{LAUNCHES[-1]}/.hydra/config.yaml"
+    assert commands == [
+        MERGER_COMMAND.format(
+            config_path=config_path,
+            base_model=f" --base-model {base_model}",
+            checkpoint_dir=checkpoint_dir,
+            model_dir=tmp_path / "model",
+        )
+    ]

@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [ckpt] fix: the VeOmni merger places every DTensor layout's
+ shards and reads the files the checkpoint holds
+
+The merger refused any DTensor on a 2-D mesh, such as HSDP's (Replicate, Shard) dense weights. Each shard is now
+placed by its own mesh coordinate and placements
+(compute_local_shape_and_global_offset) within its ep rank's run of experts, a replica's copy of a block is read once,
+and the shards must cover the tensor. Under HSDP FSDPCheckpointManager writes the shard files from the replica-0 ranks
+alone: the merger reads the files the checkpoint holds.
+---
+ .../test_veomni_hsdp_merge_on_cpu.py          |  91 +++++++++++++
+ verl/model_merger/veomni_model_merger.py      | 125 ++++++++----------
+ 2 files changed, 146 insertions(+), 70 deletions(-)
+ create mode 100644 tests/model_merger/test_veomni_hsdp_merge_on_cpu.py
+
+diff --git a/tests/model_merger/test_veomni_hsdp_merge_on_cpu.py b/tests/model_merger/test_veomni_hsdp_merge_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a67b86a96dff4f770f3c63f3814180d73c87bb22
+--- /dev/null
++++ b/tests/model_merger/test_veomni_hsdp_merge_on_cpu.py
+@@ -0,0 +1,91 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++from torch.distributed.device_mesh import init_device_mesh
++from torch.distributed.tensor import Replicate, Shard, distribute_tensor
++
++from verl.model_merger.veomni_model_merger import VeOmniModelMerger
++
++KEY = "model.language_model.layers.0.mlp.experts.gate_up_proj"
++FULL_WEIGHT = torch.arange(48, dtype=torch.float32).view(8, 6)
++WORLD_SIZE = 4
++# each layout's DTensor on the 2 x 2 ranks, and whether only the first replica writes its shard files
++REPLICA_0_WRITES_BY_LAYOUT = {
++    # FSDP2 over all ranks
++    "fsdp": False,
++    # HSDP: the replicas on the first dimension, FSDP2's shards on the second; FSDPCheckpointManager writes once
++    "hsdp": True,
++    # the PLE tables' ExtraParallel layout: rows over "ple", columns over "ple_fsdp"
++    "ple": False,
++    # routed experts: each ep rank's run of experts, sharded over its ep_fsdp ranks
++    "ep": False,
++}
++
++
++def _shard(layout: str) -> tuple[torch.Tensor, bool]:
++    """This rank's DTensor of FULL_WEIGHT in the layout, and whether it is a replica's copy."""
++    if layout == "fsdp":
++        return distribute_tensor(FULL_WEIGHT.clone(), init_device_mesh("cpu", (WORLD_SIZE,)), [Shard(0)]), False
++    if layout == "hsdp":
++        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp_replicate", "dp_shard_sp"))
++        return distribute_tensor(FULL_WEIGHT.clone(), mesh, [Replicate(), Shard(0)]), mesh.get_local_rank(
++            "dp_replicate"
++        ) != 0
++    if layout == "ple":
++        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("ple_fsdp", "ple"))
++        return distribute_tensor(FULL_WEIGHT.clone(), mesh, [Shard(1), Shard(0)]), False
++    mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("ep", "ep_fsdp"))
++    experts = FULL_WEIGHT.chunk(2)[mesh.get_local_rank("ep")].clone()
++    return distribute_tensor(experts, mesh["ep_fsdp"], [Shard(0)]), False
++
++
++def _write_shard_files(rank, rendezvous_file, checkpoint_root):
++    dist.init_process_group(backend="gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=WORLD_SIZE)
++    try:
++        for layout, replica_0_writes in REPLICA_0_WRITES_BY_LAYOUT.items():
++            weight, is_replica = _shard(layout)
++            if not (replica_0_writes and is_replica):
++                path = Path(checkpoint_root) / layout / f"model_world_size_{WORLD_SIZE}_rank_{rank}.pt"
++                torch.save({KEY: weight}, path)
++    finally:
++        dist.destroy_process_group()
++
++
++@pytest.fixture(scope="module")
++def checkpoint_root(tmp_path_factory):
++    root = tmp_path_factory.mktemp("checkpoints")
++    for layout in REPLICA_0_WRITES_BY_LAYOUT:
++        (root / layout).mkdir()
++    mp.spawn(_write_shard_files, args=(str(root / "rdzv"), str(root)), nprocs=WORLD_SIZE, join=True)
++    return root
++
++
++@pytest.mark.parametrize("layout", list(REPLICA_0_WRITES_BY_LAYOUT))
++def test_a_dtensor_merges_from_the_shard_files_its_checkpoint_holds(checkpoint_root, layout):
++    merger = VeOmniModelMerger.__new__(VeOmniModelMerger)
++    merger.config = SimpleNamespace(local_dir=str(checkpoint_root / layout))
++    merger.io_executor = ThreadPoolExecutor(max_workers=2)
++
++    state_dicts = merger._load_rank_state_dicts(WORLD_SIZE)
++
++    assert len(state_dicts) == (2 if REPLICA_0_WRITES_BY_LAYOUT[layout] else WORLD_SIZE)
++    torch.testing.assert_close(merger._merge_key(state_dicts, KEY), FULL_WEIGHT, rtol=0, atol=0)
+diff --git a/verl/model_merger/veomni_model_merger.py b/verl/model_merger/veomni_model_merger.py
+index c7224086f23de97cc36aa8a4189ad378e8c63c51..1555ebc9587f22cbe395d8fe12758acaade6e375 100644
+--- a/verl/model_merger/veomni_model_merger.py
++++ b/verl/model_merger/veomni_model_merger.py
+@@ -13,12 +13,13 @@
+ # limitations under the License.
+ 
+ import json
++import math
+ import os
+ import shutil
+ from collections import Counter, defaultdict, deque
+ from collections.abc import Mapping
+ from concurrent.futures import Future, ThreadPoolExecutor
+-from dataclasses import dataclass, fields
++from dataclasses import fields
+ from itertools import islice
+ from pathlib import Path
+ from typing import Generator, Iterable, Optional
+@@ -27,6 +28,7 @@ import torch
+ from safetensors import safe_open
+ from safetensors.torch import save
+ from torch.distributed.tensor import DTensor
++from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+ from tqdm import tqdm
+ 
+ from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+@@ -54,36 +56,6 @@ _WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".index.json")
+ _PLAIN_FLOAT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+ 
+ 
+-@dataclass(frozen=True)
+-class _ShardLocation:
+-    """Where one rank's local shard of a DTensor sits in the full tensor.
+-
+-    VeOmni shards dense params on a 1-D FSDP mesh, and routed experts on a 1-D ``ep_fsdp`` mesh whose root
+-    mesh also carries the ``ep`` dim: each ep rank owns a contiguous run of experts along dim 0.
+-    """
+-
+-    shard_rank: int
+-    ep_rank: int
+-    ep_size: int
+-    replica: bool
+-
+-
+-def _locate_shard(tensor: DTensor) -> _ShardLocation:
+-    mesh = tensor.device_mesh
+-    if mesh.ndim != 1 or len(tensor.placements) != 1:
+-        raise NotImplementedError(
+-            f"Only 1-D DTensor meshes are supported, got {mesh.mesh_dim_names} with {tensor.placements}"
+-        )
+-    root = mesh._get_root_mesh()
+-    root_coordinate = dict(zip(root.mesh_dim_names, root.get_coordinate(), strict=True))
+-    replica = any(coord != 0 for dim, coord in root_coordinate.items() if dim.endswith("replicate"))
+-    if "ep" in root_coordinate and mesh.mesh_dim_names[0] != "ep":
+-        ep_rank, ep_size = root_coordinate["ep"], root.size(root.mesh_dim_names.index("ep"))
+-    else:
+-        ep_rank, ep_size = 0, 1
+-    return _ShardLocation(mesh.get_coordinate()[0], ep_rank, ep_size, replica)
+-
+-
+ class _StreamedStateDict(Mapping):
+     """A read-once state dict whose ``items()`` streams the merged tensors instead of holding them all."""
+ 
+@@ -196,56 +168,57 @@ class VeOmniModelMerger(FSDPModelMerger):
+         self.prefetch_tensors = prefetch_tensors
+ 
+     def _load_rank_state_dicts(self, world_size: int) -> list[dict]:
+-        def load(rank: int) -> dict:
+-            model_path = Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_{rank}.pt"
+-            return torch.load(model_path, map_location="cpu", weights_only=False, mmap=True)
+-
+-        futures = [self.io_executor.submit(load, rank) for rank in range(world_size)]
+-        return [future.result() for future in tqdm(futures, desc=f"Opening {world_size} VeOmni shards")]
++        """The state dicts of the shard files the checkpoint holds."""
++        # every rank's file, or under HSDP the replica-0 ranks' alone: FSDPCheckpointManager writes each shard once
++        model_paths = [
++            Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_{rank}.pt" for rank in range(world_size)
++        ]
++        model_paths = [path for path in model_paths if path.exists()]
++
++        futures = [
++            self.io_executor.submit(torch.load, path, map_location="cpu", weights_only=False, mmap=True)
++            for path in model_paths
++        ]
++        return [future.result() for future in tqdm(futures, desc=f"Opening {len(futures)} VeOmni shards")]
+ 
+     def _merge_dtensor(self, key: str, shards: list[DTensor]) -> torch.Tensor:
+-        placement = shards[0].placements[0]
+-        if placement.is_partial():
++        """The full tensor of a DTensor's shards."""
++        first_shard = shards[0]
++        if any(placement.is_partial() for placement in first_shard.placements):
+             raise NotImplementedError(f"Partial placement is not supported: {key}")
+ 
+-        entries: dict[tuple[int, int], torch.Tensor] = {}
+-        ep_size = None
+-        for shard in shards:
+-            location = _locate_shard(shard)
+-            if ep_size is None:
+-                ep_size = location.ep_size
+-            assert location.ep_size == ep_size, f"{key}: inconsistent ep size across ranks"
+-            if location.replica or (placement.is_replicate() and location.shard_rank != 0):
+-                continue
+-            slot = (location.ep_rank, location.shard_rank)
+-            assert slot not in entries, f"{key}: ep rank {slot[0]} shard {slot[1]} is held by two ranks"
+-            entries[slot] = shard._local_tensor
++        ep_size = self._expert_location(first_shard)[1]
++        # the DTensor's shape: under expert parallelism, one ep rank's run of experts
++        ep_block_shape = list(first_shard.shape)
++        full_tensor = torch.empty([ep_block_shape[0] * ep_size, *ep_block_shape[1:]], dtype=first_shard.dtype)
+ 
+-        local_shape = list(shards[0].shape)
+-        full_shape = [local_shape[0] * ep_size, *local_shape[1:]]
+-        merged = torch.empty(full_shape, dtype=shards[0].dtype)
++        # each shard's block, placed by its own mesh coordinate and placements (FSDP's 1-D meshes, HSDP's and the PLE
++        # tables' 2-D ones) within its ep rank's run of experts; a replica's copy of a block is read once
++        block_by_start: dict[tuple[int, ...], tuple[tuple[int, ...], torch.Tensor]] = {}
++        for shard in shards:
++            ep_rank, shard_ep_size = self._expert_location(shard)
++            assert shard_ep_size == ep_size, f"{key}: inconsistent ep size across ranks"
++            block_shape, block_offset = compute_local_shape_and_global_offset(
++                shard.shape, shard.device_mesh, shard.placements
++            )
++            block_start = (ep_rank * ep_block_shape[0] + block_offset[0], *block_offset[1:])
++            block_by_start.setdefault(block_start, (block_shape, shard._local_tensor))
++        covered_element_n = sum(math.prod(block_shape) for block_shape, _ in block_by_start.values())
++        assert covered_element_n == full_tensor.numel(), (
++            f"{key}: the shards hold {covered_element_n} of its {full_tensor.numel()} elements"
++        )
+ 
+         copies = []
+-        for ep_rank in range(ep_size):
+-            ep_block = merged.narrow(0, ep_rank * local_shape[0], local_shape[0])
+-            ranks = sorted(shard_rank for er, shard_rank in entries if er == ep_rank)
+-            if placement.is_replicate():
+-                assert ranks == [0], f"{key}: missing replica for ep rank {ep_rank}"
+-                copies.append((ep_block, entries[(ep_rank, 0)]))
+-                continue
+-            assert ranks == list(range(len(ranks))), f"{key}: ep rank {ep_rank} is missing shards, got {ranks}"
+-            offset = 0
+-            for shard_rank in ranks:
+-                local = entries[(ep_rank, shard_rank)]
+-                copies.append((ep_block.narrow(placement.dim, offset, local.shape[placement.dim]), local))
+-                offset += local.shape[placement.dim]
+-            assert offset == local_shape[placement.dim], (
+-                f"{key}: shards of ep rank {ep_rank} cover {offset} of {local_shape[placement.dim]} rows"
++        for block_start, (block_shape, local_tensor) in block_by_start.items():
++            block_slices = tuple(
++                slice(dim_start, dim_start + dim_size)
++                for dim_start, dim_size in zip(block_start, block_shape, strict=True)
+             )
++            copies.append((full_tensor[block_slices], local_tensor))
+ 
+         for future in [self.io_executor.submit(dst.copy_, src) for dst, src in copies]:
+             future.result()
+-        return merged
++        return full_tensor
+ 
+     def _merge_key(self, state_dicts: list[dict], key: str) -> torch.Tensor:
+         shards = [state_dict[key] for state_dict in state_dicts]
+@@ -462,3 +435,15 @@ class VeOmniModelMerger(FSDPModelMerger):
+ 
+     def cleanup(self):
+         self.io_executor.shutdown()
++
++    @staticmethod
++    def _expert_location(shard: DTensor) -> tuple[int, int]:
++        """The ep rank whose experts a DTensor shard holds and the ep size, (0, 1) for a shard without experts."""
++        # routed experts sit on VeOmni's ep_fsdp mesh, whose root mesh has an ep dim the shard's own mesh lacks; each
++        # ep rank owns a contiguous run of experts along dim 0
++        mesh = shard.device_mesh
++        root_mesh = mesh._get_root_mesh()
++        if "ep" in (root_mesh.mesh_dim_names or ()) and "ep" not in (mesh.mesh_dim_names or ()):
++            ep_dim = root_mesh.mesh_dim_names.index("ep")
++            return root_mesh.get_coordinate()[ep_dim], root_mesh.size(ep_dim)
++        return 0, 1

@@ -5,7 +5,6 @@ import triton
 import triton.language as tl
 from liger_kernel.ops.rms_norm import _str_to_casting_mode, rms_norm_backward
 from liger_kernel.ops.utils import calculate_settings
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
 
 from pear.models.qwen3_5.trainer.operands import FP16_LIMIT, Fp16Operands, raise_range_flag
 
@@ -354,10 +353,11 @@ class DecoderLayer:
 
     @staticmethod
     def install(model, gpu_backend) -> None:
-        """Patch the decoder layers' forward; each layer holds the GPU backend."""
-        Qwen3_5DecoderLayer.forward = DecoderLayer.forward
+        """Patch the decoder layers' forward (of HF's or VeOmni's class); each layer holds the GPU backend."""
+        layers = model.model.language_model.layers
+        type(layers[0]).forward = DecoderLayer.forward
 
-        for layer in model.model.language_model.layers:
+        for layer in layers:
             layer.gpu_backend = gpu_backend
 
     @staticmethod

@@ -13,17 +13,15 @@ actor_rollout_ref:
     liger_kwargs:
       rms_norm: false  # the family installs its own precise RMSNorm: Liger leaves the norms alone
   actor:
-    fsdp_config:
+    veomni:
       # the vision tower gathered and computed in fp32 on TF32, the residual stream in fp32
-      mixed_precision:
-        fp32_modules: [model.visual]
-        fp32_modules_tf32: true
-        fp32_residual: true
-      # the family's training kernels: on any GPU a batched vision attention, the residual stream and the head's
-      # logits in fp32, precise RMSNorms
+      fp32_modules: [model.visual]
+      fp32_modules_tf32: true
+      fp32_residual: true
+      # the family's training kernels: PEAR's patches of VeOmni's model code, a batched vision attention, the residual
+      # stream and the head's logits in fp32, precise RMSNorms, and the backend of the machine's GPU generation,
+      # Blackwell or Hopper: the fused training step
       kernels: pear.models.qwen3_5.trainer.training_kernels.Qwen3_5TrainingKernels
-      # with the backend of the machine's GPU generation, Blackwell or Hopper: the fused training step
-      use_gpu_backend: true
   rollout:
     dtype: bfloat16  # the replicas' weights, but for those kept in fp32
     # the weights the replicas keep in fp32: the vision tower, and the Gated DeltaNet's A_log, which vLLM itself keeps

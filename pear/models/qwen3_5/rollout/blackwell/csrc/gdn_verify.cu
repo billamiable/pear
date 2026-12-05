@@ -664,6 +664,7 @@ constexpr int kPrepPairs = kDim / 2;        // the prep's threads per head of ch
 constexpr int kPrepThreads = kPrepPairs * (1 + kMaxRatio);
 constexpr int kPrepGram = (kItemL + kItemT) * kItemL + kItemT;  // the Gram's entries (as Sizes<kItemT>::GRAM)
 constexpr int kGramLanes = 4;               // threads per Gram entry
+constexpr int kPrepCtasPerSm = 4;           // the prep's resident CTAs per SM: its registers at most 64 per thread
 constexpr int kStreamCtasPerSm = 2;
 constexpr int kItemVecStride = kDim + 16;   // smem row stride of the vectors (conflict-free float4 fragment loads)
 constexpr int kItemValStride = kDim + 8;    // smem row stride of the values (conflict-free fragment loads)
@@ -713,6 +714,7 @@ struct alignas(16) StreamSmem {
   float4 state[kStateChunks][kThreads];  // the next item's state: each thread's chunks (its two rows, 16 columns each)
   StreamData data[2];                    // the current and the next item's step data
   float red[kItemT][kWarps];             // the outputs' squared sums per warp
+  float nw[kDim];                        // the gated norm's weights (fp32): read per item, not held across the items
 };
 
 constexpr int kItemTailBytes = sizeof(VerifyItem) - offsetof(VerifyItem, cvf);  // cvf to pad: one 16-byte-chunk copy
@@ -734,8 +736,9 @@ __device__ __forceinline__ void mma3_tf32(float (&d)[4], const uint32_t (&ah)[4]
 // One row and key head of a verify step: the conv of the key head's q / k channels and its value heads' v channels
 // (this block's record written), the value heads' gates, the Gram of the step's keys and queries; per value head the
 // delta rule's coefficients and effective vectors into its item; the normalized keys as the rank update's fragments
-__global__ void __launch_bounds__(kPrepThreads) gdn_prep_kernel(const Layer ly, const Step sp, VerifyItem* items,
-                                                                KeyHeadItem* key_items) {
+__global__ void __launch_bounds__(kPrepThreads, kPrepCtasPerSm) gdn_prep_kernel(const Layer ly, const Step sp,
+                                                                                VerifyItem* items,
+                                                                                KeyHeadItem* key_items) {
   extern __shared__ float4 smem_raw[];
   PrepSmem<kItemT>& sm = *reinterpret_cast<PrepSmem<kItemT>*>(smem_raw);
   constexpr int L8 = kItemL;
@@ -1034,8 +1037,7 @@ __global__ void __launch_bounds__(kPrepThreads) gdn_prep_kernel(const Layer ly, 
 // the boundary block's state, the running state (rank update on the state's registers as the MMA's accumulators), the
 // gated norm
 __device__ __forceinline__ void stream_item(const Layer& ly, const Step& sp, int item, int4 ri, int4 sl,
-                                            float4 (&s)[2][kColChunks], const StreamData& d, StreamSmem& sm,
-                                            float nw0, float nw1) {
+                                            float4 (&s)[2][kColChunks], const StreamData& d, StreamSmem& sm) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int g8 = lane >> 2, tig = lane & 3;
   const int HV = sp.HV, hv = item % HV;
@@ -1179,8 +1181,8 @@ __device__ __forceinline__ void stream_item(const Layer& ly, const Step& sp, int
     const float gate0 = sp.gate_sigmoid ? sigmoid(z0) : z0 * sigmoid(z0);
     const float gate1 = sp.gate_sigmoid ? sigmoid(z1) : z1 * sigmoid(z1);
     __nv_bfloat16* op = sp.out + ((long long)(tok0 + tig) * HV + hv) * kDim + r0;
-    op[0] = __float2bfloat16(o0 * rstd * nw0 * gate0);
-    op[8] = __float2bfloat16(o1 * rstd * nw1 * gate1);
+    op[0] = __float2bfloat16(o0 * rstd * sm.nw[r0] * gate0);
+    op[8] = __float2bfloat16(o1 * rstd * sm.nw[r0 + 8] * gate1);
   }
 }
 
@@ -1233,8 +1235,7 @@ __global__ void __launch_bounds__(kThreads, kStreamCtasPerSm) gdn_stream_kernel(
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     return;
   }
-  const float nw0 = param(ly.norm_w, 16 * warp + g8, ly.norm_w_f32);
-  const float nw1 = param(ly.norm_w, 16 * warp + g8 + 8, ly.norm_w_f32);
+  if (tid < kDim) sm.nw[tid] = param(ly.norm_w, tid, ly.norm_w_f32);
   // the first state does not depend on the step's kernels: it loads while the prep kernel runs
   load_state(item, sl.x);
   cp_async_commit();
@@ -1265,7 +1266,7 @@ __global__ void __launch_bounds__(kThreads, kStreamCtasPerSm) gdn_stream_kernel(
       // the next kernel (out_proj's GEMM) launches with this CTA's last item
       asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     }
-    stream_item(ly, sp, item, ri, sl, s, sm.data[buf], sm, nw0, nw1);
+    stream_item(ly, sp, item, ri, sl, s, sm.data[buf], sm);
     if (!has_next) break;
     item = next, ri = ri_next, sl = sl_next;
     next = after, ri_next = ri_after, sl_next = sl_after;

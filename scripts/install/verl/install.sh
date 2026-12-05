@@ -14,6 +14,7 @@ source "$(dirname "$0")/../common.sh"
 
 VERL_SRC=$ROOT/3rdparty/verl/src
 FLASH_ATTENTION_SRC=$WORK_DIR/src/flash-attention
+VEOMNI_SRC=$WORK_DIR/src/VeOmni
 VERL_ENV=$ENVS/verl
 PYTHON=$VERL_ENV/bin/python
 LMCACHE_DIR=$ROOT/3rdparty/LMCache
@@ -108,6 +109,16 @@ checkout_flash_attention() {
   git -C "$FLASH_ATTENTION_SRC" submodule update -q --init --depth 1 csrc/cutlass
 }
 
+# The VeOmni checkout at its pinned commit.
+checkout_veomni() {
+  if [ ! -d "$VEOMNI_SRC/.git" ]; then
+    # shellcheck disable=SC2153  # versions.env sets VEOMNI_URL, as it sets FLASH_ATTN_URL
+    git clone -q "$VEOMNI_URL" "$VEOMNI_SRC"
+  fi
+  git -C "$VEOMNI_SRC" fetch -q origin "$VEOMNI_COMMIT"
+  git -C "$VEOMNI_SRC" checkout -q "$VEOMNI_COMMIT"
+}
+
 # The environment's packages in one resolution: the GPU stack and what PEAR adds (the extra verl of pyproject.toml) with
 # the requirements of verl, which is checked out at its pinned commit with the patches of 3rdparty/verl when it is
 # missing. Then verl and PEAR, editable: vLLM finds PEAR's plugin (pyproject.toml) through the environment's metadata.
@@ -115,9 +126,14 @@ install_packages() {
   create_environment "$VERL_ENV" "$VERL_PYTHON_VERSION"
   bash "$ROOT/3rdparty/verl/scripts/checkout_verl.sh"
 
-  uv pip install --python "$PYTHON" --torch-backend="$CUDA_TAG" \
+  uv pip install --python "$PYTHON" --torch-backend="$VERL_CUDA_TAG" --index "$VLLM_WHEELS_INDEX_URL" \
     -r "$ROOT/pyproject.toml" --extra verl -r "$VERL_SRC/requirements.txt"
   uv pip install --python "$PYTHON" --no-deps -e "$VERL_SRC" -e "$ROOT"
+
+  # VeOmni without its requirements, as verl installs it: they pin torch and cap datasets and packaging below the
+  # environment's, and what its engine imports is all here
+  checkout_veomni
+  uv pip install --python "$PYTHON" --no-deps "$VEOMNI_SRC"
 }
 
 # The compiler, nvvm and the remaining headers next to the library wheels torch brought, which makes the environment a

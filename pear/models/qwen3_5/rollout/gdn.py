@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import torch
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -5,14 +7,26 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedD
 from vllm.utils.torch_utils import _encode_layer_name
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 
+# the state blocks a request reserves for its draft tokens: none, the backends' verify kernels replay the committed
+# tokens of its last verify block from its one state slot
+NUM_SPECULATIVE_BLOCKS = 0
+
 
 class RolloutGDNAttention(QwenGatedDeltaNetAttention):
     """vLLM's Qwen Gated DeltaNet layer whose core a GPU backend computes from its packed projections."""
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        # vLLM's layer has FlashInfer's prefill write the states at a prefill's inner block boundaries and the scheduler
-        # stop splitting prefills there; the backends' prefill kernels write a sequence's final state only, so the
-        # scheduler splits every prefill at the block boundaries, whose states the prefix cache serves
+    def get_kv_cache_config(self, vllm_config):
+        # one state slot per request in place of vLLM's slot per draft token (with a drafter; without one there are
+        # none): the KV cache manager, the runner's block tables and the model state's aligned indices take it
+        config = super().get_kv_cache_config(vllm_config)
+        manager_config = config.manager_config.replace_params(num_speculative_blocks=NUM_SPECULATIVE_BLOCKS)
+
+        return dataclasses.replace(config, manager_config=manager_config)
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        # vLLM's layer has its prefill (FlashInfer's, FLA's) write the states at a prefill's inner checkpoints and the
+        # scheduler stop splitting prefills there; the backends' prefill kernels write a sequence's final state only, so
+        # the scheduler splits every prefill at the block boundaries, whose states the prefix cache serves
         return None
 
     def computes_core(self, hidden_states: torch.Tensor) -> bool:
@@ -89,16 +103,19 @@ class RolloutGDNMetadataBuilder(GDNAttentionMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
+        # the speculative state blocks the layers' KV cache config holds (RolloutGDNAttention.get_kv_cache_config), not
+        # vLLM's count from the drafter: vLLM's block-table gather reads it
+        self.num_speculative_blocks = NUM_SPECULATIVE_BLOCKS
         # vLLM opts in its own class only. The GDN groups differ only in their state slots: the runner builds the first
         # group's metadata and derives the others' (update_block_table re-gathers a speculative step's slots too)
         self.supports_update_block_table = True
-        # under mamba_cache_mode align, this group's state slots of the step, which vLLM's model state computes for
-        # every group in one launch for the builders that declare them
+        # with prefix caching, this group's state slots of the step, which vLLM's model state computes for every group
+        # in one launch for the builders that declare them
         self.mamba_aligned_state_indices = None
 
     def state_slots(self, block_table: torch.Tensor, num_reqs: int) -> torch.Tensor:
-        """The requests' state slots in this group: under align mode the block of their last token (vLLM's precomputed
-        indices), else their one block."""
+        """The requests' state slots in this group: with prefix caching the block of their last token (vLLM's
+        precomputed indices), else their one block."""
         slots = self.mamba_aligned_state_indices if self.mamba_aligned_state_indices is not None else block_table
 
         return slots[:num_reqs, 0]

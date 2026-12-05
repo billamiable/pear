@@ -208,22 +208,23 @@ class FullAttention:
 
     @staticmethod
     def install(model, gpu_backend) -> None:
-        """Patch the attention layers' forward, projections and q/k norms; each layer holds the GPU backend."""
-        modeling.Qwen3_5Attention.forward = FullAttention.forward
+        """Patch the attention layers' forward (of HF's or VeOmni's class), projections and q/k norms; each layer holds
+        the GPU backend."""
+        layers = model.model.language_model.layers
+        attentions = [layer.self_attn for layer in layers if layer.block_type == "full_attention"]
+        type(attentions[0]).forward = FullAttention.forward
         flash_attention._flash_attention_forward = UlyssesPackedAttention.forward
 
-        for layer in model.model.language_model.layers:
-            if layer.block_type == "full_attention":
-                attention = layer.self_attn
-                attention.gpu_backend = gpu_backend
+        for attention in attentions:
+            attention.gpu_backend = gpu_backend
 
-                # fp32 outputs: the q/k norms and the rotary embedding compute on them, v and the attention's output
-                # are rounded once for the kernels; o_proj's output joins the fp32 residual stream
-                for projection in (attention.q_proj, attention.k_proj, attention.v_proj, attention.o_proj):
-                    Fp32OutputLinear.install(projection)
+            # fp32 outputs: the q/k norms and the rotary embedding compute on them, v and the attention's output are
+            # rounded once for the kernels; o_proj's output joins the fp32 residual stream
+            for projection in (attention.q_proj, attention.k_proj, attention.v_proj, attention.o_proj):
+                Fp32OutputLinear.install(projection)
 
-                for norm in (attention.q_norm, attention.k_norm):
-                    FullAttention.install_head_norm(norm)
+            for norm in (attention.q_norm, attention.k_norm):
+                FullAttention.install_head_norm(norm)
 
     @staticmethod
     def install_head_norm(norm) -> None:

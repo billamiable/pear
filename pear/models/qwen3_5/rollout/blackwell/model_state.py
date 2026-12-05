@@ -25,14 +25,14 @@ class BlackwellRolloutModelState(Qwen3_5RolloutModelState):
         num_speculative_tokens = self.vllm_config.num_speculative_tokens
         if num_speculative_tokens == 0:
             return
-        if not self._align_mode:
-            raise NotImplementedError("the Gated DeltaNet verify steps under replaySSM need mamba_cache_mode align")
+        if not self.prefix_caching:
+            raise NotImplementedError("the Gated DeltaNet verify steps under replaySSM need prefix caching")
 
         # the GDN layers of each mamba group, in the order of vLLM's aligned indices (its sorted mamba group ids)
         forward_context = self.vllm_config.compilation_config.static_forward_context
         groups = [
             [forward_context[name] for name in kv_cache_config.kv_cache_groups[group_id].layer_names]
-            for group_id in self._mamba_group_ids
+            for group_id in self._mamba_ctx.mamba_group_ids
         ]
         self.replay_state = ReplayState.instance = ReplayState(
             groups, self.max_num_reqs, 1 + num_speculative_tokens, self._mamba_ctx.block_size, self.device

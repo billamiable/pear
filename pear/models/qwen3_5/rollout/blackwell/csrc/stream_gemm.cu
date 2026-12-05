@@ -142,12 +142,12 @@ __global__ void __launch_bounds__(kThreads, 1)
     tma_prefetch_map(&x_map);
     tma_prefetch_map(&out_map);
   }
+  // a pair: both CTAs running and their barriers initialized before anything lands in the other's shared memory: its
+  // loads, its commits and the pair allocation's handshake
+  if (PAIR) cluster_sync();
   if (warp == kProducers) tc_alloc<PAIR>(tmem_slot, tmem_cols);
   tc_fence_before();
-  if (PAIR)
-    cluster_sync();  // both CTAs' barriers initialized before the other's loads and commits land on them
-  else
-    __syncthreads();
+  __syncthreads();
   tc_fence_after();
   const uint32_t tmem = *tmem_slot;
 

@@ -289,6 +289,8 @@ def _built_trainer(
         {
             "algorithm": {"filter_groups": {"enable": False}},
             "actor_rollout_ref": {"rollout": {"n": 8, "multi_turn": {"tool_config_path": tool_config_path}}},
+            # verl's prepare_step reads its custom_dataloader, none here
+            "data": {},
             "trainer": {
                 "v1": {
                     "separate_async": {},

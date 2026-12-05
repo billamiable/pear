@@ -7,7 +7,7 @@ class Qwen3_5MTPSpeculatorConfig(MTPSpeculatorConfig):
     argmax over the ranks' vocabulary shards of logits in the target's lm_head dtype."""
 
     speculator_class = "pear.models.qwen3_5.rollout.speculator.Qwen3_5MTPSpeculator"
-    # the weight sync refreshes no quantized copy of the target's lm_head (vLLM does in reset_lora_state alone)
+    # the weight sync refreshes no quantized copy of the target's lm_head (only vLLM's on_target_weights_replaced does)
     supported_options = MTPSpeculatorConfig.supported_options - {"draft_lm_head_quantization"}
     # the speculator's draft forward takes no prefill-context-parallel inputs
     supports_pcp = False
@@ -15,8 +15,8 @@ class Qwen3_5MTPSpeculatorConfig(MTPSpeculatorConfig):
     @classmethod
     def adapt_draft_model_config(cls, spec: SpeculativeConfig) -> None:
         super().adapt_draft_model_config(spec)
-        # the target's lm_head dtype (PEAR's hf_overrides), which vLLM hands no draft: dict hf_overrides are the
-        # target's alone
+        # the target's lm_head dtype (PEAR's hf_overrides), which vLLM hands no draft: of dict hf_overrides only the
+        # RoPE keys reach it
         spec.draft_model_config.hf_config.head_dtype = getattr(spec.target_model_config.hf_config, "head_dtype", None)
 
     @classmethod

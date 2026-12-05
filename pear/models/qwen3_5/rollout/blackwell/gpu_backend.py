@@ -24,6 +24,23 @@ class BlackwellRolloutGpuBackend(RolloutGpuBackend):
     tensor_parallel_size = TP_SIZE
     model_cls = BlackwellQwen3_5ForConditionalGeneration
     draft_model_cls = BlackwellQwen3_5MTP
+    FLASHINFER_PAGED_BACKEND = "trtllm-gen"  # the FlashInfer paged backend whose kernels the attention launches itself
+
+    @classmethod
+    def can_implement(cls, vllm_config) -> tuple[bool, str | None]:
+        is_implementable, reason = super().can_implement(vllm_config)
+        if not is_implementable:
+            return is_implementable, reason
+
+        # --attention-backend CAKE moves vLLM's FlashInfer attention onto Cake's kernels, which the launchers bypass
+        flashinfer_paged_backend = vllm_config.attention_config.flashinfer_paged_backend
+        if flashinfer_paged_backend != cls.FLASHINFER_PAGED_BACKEND:
+            return (
+                False,
+                f"its attention runs FlashInfer's {cls.FLASHINFER_PAGED_BACKEND}, not {flashinfer_paged_backend}",
+            )
+
+        return True, None
 
     @classmethod
     def configure(cls, compilation_config: dict, max_num_seqs: int, max_num_batched_tokens: int) -> None:

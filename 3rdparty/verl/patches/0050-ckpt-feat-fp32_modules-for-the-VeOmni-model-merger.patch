@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [ckpt] feat: --fp32_modules for the VeOmni model merger
+
+The VeOmni merger saves the weights whose names contain one of the given substrings in fp32, as the FSDP merger does,
+also against a base checkpoint that stores them in bf16.
+---
+ .../test_veomni_fp32_modules_on_cpu.py        | 46 +++++++++++++++++++
+ verl/model_merger/veomni_model_merger.py      | 28 +++++++++--
+ 2 files changed, 69 insertions(+), 5 deletions(-)
+ create mode 100644 tests/model_merger/test_veomni_fp32_modules_on_cpu.py
+
+diff --git a/tests/model_merger/test_veomni_fp32_modules_on_cpu.py b/tests/model_merger/test_veomni_fp32_modules_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fb4efc6281f281f5f2b6665c138ad1594af1c1b
+--- /dev/null
++++ b/tests/model_merger/test_veomni_fp32_modules_on_cpu.py
+@@ -0,0 +1,46 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import types
++
++import pytest
++import torch
++
++from verl.model_merger.veomni_model_merger import VeOmniModelMerger
++
++A_LOG = "model.language_model.layers.0.linear_attn.A_log"
++UP_PROJ = "model.language_model.layers.0.mlp.up_proj.weight"
++# fp32 master values that bf16 cannot represent
++MASTER_VALUES = torch.tensor([0.1234567, 1.7654321])
++# a base checkpoint that stores both in bf16, as a model on the Hub does
++BASE_META = {A_LOG: (torch.bfloat16, [2]), UP_PROJ: (torch.bfloat16, [2])}
++
++
++def _export(name, fp32_modules, base_model_path=None):
++    merger = VeOmniModelMerger.__new__(VeOmniModelMerger)
++    merger.config = types.SimpleNamespace(fp32_modules=fp32_modules, base_model_path=base_model_path)
++    return merger._export_tensor(name, MASTER_VALUES, torch.bfloat16, set(), BASE_META if base_model_path else {})
++
++
++@pytest.mark.parametrize("base_model_path", [None, "/base"])
++def test_the_fp32_modules_keep_their_fp32_values(base_model_path):
++    a_log = _export(A_LOG, ["A_log"], base_model_path)
++    up_proj = _export(UP_PROJ, ["A_log"], base_model_path)
++
++    assert a_log.dtype == torch.float32 and torch.equal(a_log, MASTER_VALUES)
++    assert up_proj.dtype == torch.bfloat16
++
++
++def test_without_fp32_modules_every_master_weight_is_bf16():
++    assert {_export(name, []).dtype for name in (A_LOG, UP_PROJ)} == {torch.bfloat16}
+diff --git a/verl/model_merger/veomni_model_merger.py b/verl/model_merger/veomni_model_merger.py
+index 06674e9a9e93102cf5ac6d91e29acc0a994b4f4d..c7224086f23de97cc36aa8a4189ad378e8c63c51 100644
+--- a/verl/model_merger/veomni_model_merger.py
++++ b/verl/model_merger/veomni_model_merger.py
+@@ -371,11 +371,7 @@ class VeOmniModelMerger(FSDPModelMerger):
+         for name, tensor in weights:
+             if name in tied_aliases:
+                 continue
+-            if export_dtype is not None and tensor.dtype == torch.float32 and name not in preserved_names:
+-                tensor = tensor.to(export_dtype)
+-            if self.config.base_model_path:
+-                assert name in base_meta, f"{name}: exported weight is not in the base checkpoint"
+-                tensor = self._match_base_tensor(name, tensor, *base_meta[name])
++            tensor = self._export_tensor(name, tensor, export_dtype, preserved_names, base_meta)
+             assert name not in exported, f"{name} exported twice"
+             exported.add(name)
+             writer.add(name, tensor)
+@@ -388,6 +384,28 @@ class VeOmniModelMerger(FSDPModelMerger):
+         if self.config.hf_upload:
+             self.upload_to_huggingface()
+ 
++    def _export_tensor(
++        self,
++        name: str,
++        tensor: torch.Tensor,
++        export_dtype: Optional[torch.dtype],
++        preserved_names: set[str],
++        base_meta: dict[str, tuple[torch.dtype, list[int]]],
++    ) -> torch.Tensor:
++        """The tensor as the merged model stores it."""
++        # fp32 master weights narrow to the export dtype, except the preserved names and the fp32 modules (the weights
++        # a rollout engine computes in fp32), which stay in fp32; a converter's export (no export dtype) picks its own
++        is_fp32_module = export_dtype is not None and any(pattern in name for pattern in self.config.fp32_modules)
++        if is_fp32_module:
++            tensor = tensor.float()
++        elif export_dtype is not None and tensor.dtype == torch.float32 and name not in preserved_names:
++            tensor = tensor.to(export_dtype)
++        if self.config.base_model_path:
++            assert name in base_meta, f"{name}: exported weight is not in the base checkpoint"
++            dtype, shape = base_meta[name]
++            tensor = self._match_base_tensor(name, tensor, torch.float32 if is_fp32_module else dtype, shape)
++        return tensor
++
+     @staticmethod
+     def _match_base_tensor(name: str, tensor: torch.Tensor, dtype: torch.dtype, shape: list[int]) -> torch.Tensor:
+         """Store the tensor like the base checkpoint does; only plain float precision may differ."""

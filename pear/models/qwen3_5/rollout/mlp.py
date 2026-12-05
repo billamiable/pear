@@ -1,5 +1,5 @@
 from flashinfer.activation import silu_and_mul
-from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as Qwen3NextMLP
+from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
 
 
 class Qwen3_5RolloutMLP(Qwen3NextMLP):

@@ -14,10 +14,10 @@ the standalone rollout replicas, so that each is placed on the nodes that carry 
  3 files changed, 10 insertions(+), 1 deletion(-)
 
 diff --git a/verl/single_controller/ray/base.py b/verl/single_controller/ray/base.py
-index b2f1859b9a865f9cfa9f2b566da6b03371e3eadb..ec226f46da9a2efb270e663546d0ff638a248013 100644
+index c392569799c49fefecd861e6a10fb98b10fe9b93..4608e07645125a6e47cfbbcda549554eef5b8b2d 100644
 --- a/verl/single_controller/ray/base.py
 +++ b/verl/single_controller/ray/base.py
-@@ -194,6 +194,7 @@ class ResourcePoolManager:
+@@ -193,6 +193,7 @@ class ResourcePoolManager:
      resource_pool_spec: dict[str, list[int]]
      mapping: dict[int, str]
      max_colocate_count: int = 3
@@ -25,7 +25,7 @@ index b2f1859b9a865f9cfa9f2b566da6b03371e3eadb..ec226f46da9a2efb270e663546d0ff63
      resource_pool_dict: dict[str, RayResourcePool] = field(default_factory=dict)
  
      def __post_init__(self):
-@@ -219,6 +220,7 @@ class ResourcePoolManager:
+@@ -218,6 +219,7 @@ class ResourcePoolManager:
                  use_gpu=True,
                  max_colocate_count=self.max_colocate_count,
                  name_prefix=resource_pool_name,
@@ -34,10 +34,10 @@ index b2f1859b9a865f9cfa9f2b566da6b03371e3eadb..ec226f46da9a2efb270e663546d0ff63
              self.resource_pool_dict[resource_pool_name] = resource_pool
  
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index 28b6b6bb751336812eb07035dac78061484c73ee..1eed28b6e08957bf49f29d19d5882e2673efd637 100644
+index 8629181b7e95b26cd0ea7791d418ec56089b0176..dc186016f22f131ce285b4d6f1d3d7467d582147 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
-@@ -847,7 +847,12 @@ class PPOTrainer(ABC):
+@@ -925,7 +925,12 @@ class PPOTrainer(ABC):
              resource_pool_spec["teacher_pool"] = teacher_pool
              self.mapping[Role.TeacherModel] = "teacher_pool"
  
@@ -52,19 +52,19 @@ index 28b6b6bb751336812eb07035dac78061484c73ee..1eed28b6e08957bf49f29d19d5882e26
      def _load_checkpoint(self):
          self.global_steps = 0
 diff --git a/verl/workers/rollout/replica.py b/verl/workers/rollout/replica.py
-index 1b7c8c767ff04ece456db31a5844b1aa5ecbc8fc..a48a3e7eff295d33ba0a209e5a83ec9f9ae8f815 100644
+index 958e0ad00082073c7dbf3c5d34d117f1316f1368..6afa0c3318df90b05188e5080ae5a4dba131a3ec 100644
 --- a/verl/workers/rollout/replica.py
 +++ b/verl/workers/rollout/replica.py
-@@ -199,10 +199,12 @@ class RolloutReplica(ABC):
-         resource_pool_spec = {
-             resource_pool_name: [self.gpus_per_replica_node] * self.nnodes,
-         }
-+        custom = self.config.get("custom") or {}  # custom.node_label: the Ray node resource the replicas require
-         resource_pool_manager = ResourcePoolManager(
-             resource_pool_spec=resource_pool_spec,
-             mapping=None,
-             max_colocate_count=2,
-+            accelerator_type=custom.get("node_label"),  # see trainer.node_label
-         )
-         resource_pool_manager.create_resource_pool()
-         self.resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]
+@@ -222,10 +222,12 @@ class RolloutReplica(ABC):
+             resource_pool_spec = {
+                 resource_pool_name: [self.gpus_per_replica_node] * self.nnodes,
+             }
++            custom = self.config.get("custom") or {}  # custom.node_label: the Ray node resource the replicas require
+             resource_pool_manager = ResourcePoolManager(
+                 resource_pool_spec=resource_pool_spec,
+                 mapping=None,
+                 max_colocate_count=2,
++                accelerator_type=custom.get("node_label"),  # see trainer.node_label
+             )
+             resource_pool_manager.create_resource_pool()
+             resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]

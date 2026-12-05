@@ -80,7 +80,7 @@ def test_the_draft_steps_kernel_is_vllms_decode_inputs_then_the_m_rope_advance_b
     mtp = speculator(torch.Generator(DEVICE).manual_seed(num_reqs), advance_draft_positions)
     input_batch = types.SimpleNamespace(seq_lens=torch.randint(1, MAX_MODEL_LEN, (num_reqs,), device=DEVICE).int())
     num_rejected = torch.randint(0, NUM_SPECULATIVE_TOKENS + 1, (num_reqs,), device=DEVICE).int()
-    # vLLM 0.34's kernel, then each request's M-RoPE rows one past those of its last token, on the same buffers drawn
+    # vLLM's kernel, then each request's M-RoPE rows one past those of its last token, on the same buffers drawn
     # again
     want = speculator(torch.Generator(DEVICE).manual_seed(num_reqs), advance_draft_positions)
     inputs = want.input_buffers
@@ -143,7 +143,7 @@ def test_a_draft_step_is_vllms_input_update_then_the_m_rope_advance_bit_for_bit(
 ):
     seed = num_reqs * NUM_SPECULATIVE_TOKENS + step
     mtp = draft_step_speculator(torch.Generator(DEVICE).manual_seed(seed), advance_draft_positions, num_reqs, step)
-    # vLLM 0.34's update of the next draft step's inputs, then each request's M-RoPE rows one past the last but after
+    # vLLM's update of the next draft step's inputs, then each request's M-RoPE rows one past the last but after
     # the final draft step, on the same buffers drawn again
     want = draft_step_speculator(torch.Generator(DEVICE).manual_seed(seed), advance_draft_positions, num_reqs, step)
     update_draft_inputs(

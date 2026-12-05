@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] [data] feat: data.pixel_dtype, the dtype the agent loop
+ stores pixel tensors in
+
+The agent loop casts the processor's pixel_values and pixel_values_videos to data.pixel_dtype, e.g. bf16, which
+halves their bytes in every stored trajectory. null, the default, keeps the processor's dtype.
+---
+ .../ppo/v1/test_agent_loop_tq_on_cpu.py       | 42 +++++++++++++++++++
+ verl/experimental/agent_loop/agent_loop.py    |  6 +++
+ .../_generated_ppo_megatron_trainer.yaml      |  1 +
+ .../_generated_ppo_torchtitan_trainer.yaml    |  1 +
+ .../config/_generated_ppo_trainer.yaml        |  1 +
+ .../config/_generated_ppo_veomni_trainer.yaml |  1 +
+ verl/trainer/config/data/legacy_data.yaml     |  4 ++
+ 7 files changed, 56 insertions(+)
+
+diff --git a/tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py b/tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py
+index 2c948ee54acf61a1ab416dad8d1dd51a37846d16..66b7cf6d65cd0af7aa3e5340e88dbbf359b7f7c2 100644
+--- a/tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py
++++ b/tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py
+@@ -145,6 +145,48 @@ async def test_agent_loop_tq_postprocess_skips_rollout_topk_on_validate(monkeypa
+     assert "rollout_topk_log_probs" not in fields.keys()
+ 
+ 
++def test_pixel_dtype_switch():
++    """data.pixel_dtype: None keeps the processor's fp32 pixel tensors, bf16 casts them; grids and seqlens stay as
++    they are."""
++    from types import SimpleNamespace
++
++    from omegaconf import OmegaConf
++    from transformers import BatchFeature
++
++    from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
++
++    pixels = torch.randn(2048, 1536)
++    grid = torch.tensor([[1, 32, 32], [1, 32, 32]])
++
++    def processor(text, images=None, videos=None, audio=None, return_tensors="pt", **kwargs):
++        return BatchFeature(
++            {"pixel_values": pixels.clone(), "image_grid_thw": grid.clone(), "input_ids": torch.tensor([[1]])}
++        )
++
++    processor.image_token_id, processor.video_token_id = 151655, None
++    output = SimpleNamespace(multi_modal_data={"images": [object(), object()]}, mm_processor_kwargs=None)
++
++    def compute(pixel_dtype):
++        # a real worker instance with the attributes __init__ sets, so a wrong attribute in the method fails here
++        worker = AgentLoopWorker.__new__(AgentLoopWorker)
++        worker.config = OmegaConf.create({"data": {"pixel_dtype": pixel_dtype}})
++        worker.processor, worker.tokenizer, worker.mm_processor_kwargs = (
++            processor,
++            SimpleNamespace(decode=lambda ids, **kw: "x"),
++            {},
++        )
++        return worker._compute_multi_modal_inputs(output, torch.tensor([[1, 151655, 151655, 2]]))
++
++    out = compute(None)  # the default: the processor's dtype
++    assert out["pixel_values"].dtype == torch.float32 and torch.equal(out["pixel_values"], pixels)
++    out = compute("bf16")
++    assert out["pixel_values"].dtype == torch.bfloat16 and torch.equal(
++        out["pixel_values"].float(), pixels.to(torch.bfloat16).float()
++    )
++    assert out["image_grid_thw"].dtype == torch.int64 and torch.equal(out["image_grid_thw"], grid)
++    assert torch.equal(out["images_seqlens"], torch.tensor([1024, 1024])) and "input_ids" not in out
++
++
+ def test_a_restored_group_runs_only_its_unfinished_sessions(monkeypatch):
+     """A row with __unfinished_session_ids__ (a group restored from a checkpoint) runs exactly those sessions; a row
+     without runs rollout.n of them; each group then reports finished."""
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index 063ffc397d1cb90304e688a2860846f76a66d9b7..e81be302394a1a7fe93a4c1f0dfcb1974d99a884 100644
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -64,6 +64,7 @@ from verl.utils.tokenizer import (
+ )
+ from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
+ from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
++from verl.utils.torch_dtypes import PrecisionType
+ from verl.workers.config import (
+     HFModelConfig,
+     RolloutConfig,
+@@ -1032,6 +1033,11 @@ class AgentLoopWorker:
+         # We must use dict(multi_modal_inputs) to convert BatchFeature values to a new dict
+         # because np.array() only keeps the keys for BatchFeature.
+         multi_modal_inputs = dict(multi_modal_inputs.convert_to_tensors("pt"))
++        if self.config.data.get("pixel_dtype") is not None:  # see data.pixel_dtype
++            dtype = PrecisionType.to_dtype(self.config.data.pixel_dtype)
++            for key in ("pixel_values", "pixel_values_videos"):
++                if key in multi_modal_inputs and torch.is_floating_point(multi_modal_inputs[key]):
++                    multi_modal_inputs[key] = multi_modal_inputs[key].to(dtype)
+         image_grid_thw = multi_modal_inputs.get("image_grid_thw")
+         if image_grid_thw is not None:
+             images_seqlens = torch.repeat_interleave(image_grid_thw[:, 1] * image_grid_thw[:, 2], image_grid_thw[:, 0])
+diff --git a/verl/trainer/config/_generated_ppo_megatron_trainer.yaml b/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
+index b0b27ffec44d884cbf9bae6a8a77ac42317bca6c..2c50244fec1d51ae84fd0d36b369ecd3b72d11e2 100644
+--- a/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
+@@ -536,6 +536,7 @@ data:
+   seed: null
+   dataloader_num_workers: 8
+   image_patch_size: 14
++  pixel_dtype: null
+   validation_shuffle: false
+   filter_overlong_prompts: false
+   filter_overlong_prompts_workers: 1
+diff --git a/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml b/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
+index ad3d9e7100b9d55d49912ed9ae38a4259db60ec5..73c004ba92f724b565fc9a75316bee68da1de013 100644
+--- a/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
+@@ -491,6 +491,7 @@ data:
+   seed: null
+   dataloader_num_workers: 8
+   image_patch_size: 14
++  pixel_dtype: null
+   validation_shuffle: false
+   filter_overlong_prompts: false
+   filter_overlong_prompts_workers: 1
+diff --git a/verl/trainer/config/_generated_ppo_trainer.yaml b/verl/trainer/config/_generated_ppo_trainer.yaml
+index 4c55f9cf89e1b07dbf27485a94519e2355861e83..73c1b03ef11302b2e87c10521159a256b6b6b86a 100644
+--- a/verl/trainer/config/_generated_ppo_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_trainer.yaml
+@@ -512,6 +512,7 @@ data:
+   seed: null
+   dataloader_num_workers: 8
+   image_patch_size: 14
++  pixel_dtype: null
+   validation_shuffle: false
+   filter_overlong_prompts: false
+   filter_overlong_prompts_workers: 1
+diff --git a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+index de0dcdb30e4f03d22219ea051f47ea523801b60b..920f48c183db30468e162e3c2a3e394b540d0525 100644
+--- a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+@@ -527,6 +527,7 @@ data:
+   seed: null
+   dataloader_num_workers: 8
+   image_patch_size: 14
++  pixel_dtype: null
+   validation_shuffle: false
+   filter_overlong_prompts: false
+   filter_overlong_prompts_workers: 1
+diff --git a/verl/trainer/config/data/legacy_data.yaml b/verl/trainer/config/data/legacy_data.yaml
+index 68fddbaabc2daa73bae73d4c8e08d07efd30fa0d..55746f07dc9f9e9d19283c3904550db3d1eeaf73 100644
+--- a/verl/trainer/config/data/legacy_data.yaml
++++ b/verl/trainer/config/data/legacy_data.yaml
+@@ -76,6 +76,10 @@ dataloader_num_workers: 8
+ # image patch size
+ image_patch_size: 14
+ 
++# Dtype the pixel tensors are stored in (the processor emits fp32; a vision tower that casts its input to bf16 anyway
++# loses nothing and every trajectory halves its bytes). null keeps the processor's dtype.
++pixel_dtype: null
++
+ # Whether to shuffle the validation set.
+ validation_shuffle: False
+ 

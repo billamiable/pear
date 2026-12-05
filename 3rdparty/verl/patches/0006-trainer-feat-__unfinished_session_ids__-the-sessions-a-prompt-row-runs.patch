@@ -8,27 +8,18 @@ AgentLoopWorkerTQ runs the session ids a prompt row carries under __unfinished_s
 rollout.n of them, a per-prompt key like __rollout_n__ and __do_sample__. Hook for the PEAR-specific resume, which
 re-issues a restored group with the sessions it had not stored.
 ---
- .../ppo/v1/test_agent_loop_tq_on_cpu.py       | 59 +++++++++++++++++++
+ .../ppo/v1/test_agent_loop_tq_on_cpu.py       | 58 +++++++++++++++++++
  verl/trainer/ppo/v1/agent_loop_tq.py          |  4 +-
- 2 files changed, 62 insertions(+), 1 deletion(-)
+ 2 files changed, 61 insertions(+), 1 deletion(-)
 
 diff --git a/tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py b/tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py
-index 1900194cfb5d066c318efea62662ea7533319582..6be2ccca6b3d076625e0d0a5a96d6c1b8f01dc83 100644
+index 483303c18f341d2da265b767c126e3f02bf343bb..2c948ee54acf61a1ab416dad8d1dd51a37846d16 100644
 --- a/tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py
 +++ b/tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py
-@@ -14,6 +14,8 @@
+@@ -143,3 +143,61 @@ async def test_agent_loop_tq_postprocess_skips_rollout_topk_on_validate(monkeypa
  
- import asyncio
- 
-+import torch
-+
- from verl.trainer.ppo.v1.agent_loop_tq import _settle_session_tasks
- 
- 
-@@ -37,3 +39,60 @@ def test_settle_session_tasks_waits_for_siblings_after_failure():
-         assert isinstance(errors[0], RuntimeError)
- 
-     asyncio.run(run())
+     assert "rollout_topk_ids" not in fields.keys()
+     assert "rollout_topk_log_probs" not in fields.keys()
 +
 +
 +def test_a_restored_group_runs_only_its_unfinished_sessions(monkeypatch):
@@ -62,6 +53,7 @@ index 1900194cfb5d066c318efea62662ea7533319582..6be2ccca6b3d076625e0d0a5a96d6c1b
 +                    "top_p": 1.0,
 +                    "top_k": -1,
 +                    "calculate_log_probs": False,
++                    "topk_log_probs": 0,
 +                    "agent": {"default_agent_loop": "tool_agent"},
 +                }
 +            }
@@ -87,10 +79,10 @@ index 1900194cfb5d066c318efea62662ea7533319582..6be2ccca6b3d076625e0d0a5a96d6c1b
 +    assert sorted(sessions) == [("a", 5, 1), ("a", 5, 3), ("b", 5, 0)] + [("c", 7, i) for i in range(4)]
 +    assert sorted(statuses) == sorted([(uid, "running") for uid in "abc"] + [(uid, "finished") for uid in "abc"])
 diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
-index 05f5604315f5d4902353caaffd0c36cb3129806c..f950698f31aca0ceac57863afbbd79c18eb044c0 100644
+index c078e6370e1b697a8d613064d4d116d875457a41..580badb2e1ed60ff0d922b8645032fbabb59f444 100644
 --- a/verl/trainer/ppo/v1/agent_loop_tq.py
 +++ b/verl/trainer/ppo/v1/agent_loop_tq.py
-@@ -113,6 +113,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+@@ -118,6 +118,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
              # NOTE: user can dynamically adjust n for each sample here, e.g according to task difficulty.
              config = self.config.actor_rollout_ref.rollout
              n = prompt.pop("__rollout_n__", config.n if not trajectory["validate"] else config.val_kwargs.n)
@@ -99,7 +91,7 @@ index 05f5604315f5d4902353caaffd0c36cb3129806c..f950698f31aca0ceac57863afbbd79c1
              do_sample = prompt.pop("__do_sample__", True)
  
              run_sampling_params = dict(sampling_params)
-@@ -120,7 +122,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+@@ -125,7 +127,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                  apply_greedy_sampling_params(run_sampling_params)
  
              tasks = []

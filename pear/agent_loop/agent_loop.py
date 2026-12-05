@@ -216,12 +216,15 @@ class PearAgentLoop(ToolAgentLoop):
         if agent_data.response_logprobs:
             agent_data.response_logprobs = response_logprobs or []
         if agent_data.response_topk_ids is not None:  # score centering: the message's tokens get placeholder heads
-            agent_data.response_topk_ids, agent_data.response_topk_log_probs = (
-                self.continuous_token_builder.align_response_topk(
-                    merge_result,
-                    agent_data.response_topk_ids,
-                    agent_data.response_topk_log_probs,
-                )
+            (
+                agent_data.response_topk_ids,
+                agent_data.response_topk_log_probs,
+                agent_data.response_support_complete,
+            ) = self.continuous_token_builder.align_response_topk(
+                merge_result,
+                agent_data.response_topk_ids,
+                agent_data.response_topk_log_probs,
+                agent_data.response_support_complete,
             )
 
         agent_data.user_turns += 1

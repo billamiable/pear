@@ -26,7 +26,7 @@ from vllm.third_party.flash_linear_attention.ops.solve_tril import (
 from vllm.third_party.flash_linear_attention.ops.wy_fast import recompute_w_u_fwd_kernel
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -239,7 +239,7 @@ def fla_chunks(scratch, lay, NT, initial, scale):
     )
     chunk_scaled_dot_kkt_fwd_kernel.fn.fn[(NT, HV)](
         scratch.k, scratch.beta, g_cum, A, cu, ci, T, H=HV, Hg=H, K=K, BT=CHUNK, BK=128, IS_VARLEN=True, USE_G=True,
-        CAST_DOT_TO_K_DTYPE=False, num_warps=8, num_stages=2,
+        num_warps=8, num_stages=2,
     )  # fmt: skip
     merge_16x16_to_64x64_inverse_kernel.fn.fn[(NT, HV)](
         A, Ai, cu, ci, T, H=HV, BT=CHUNK, USE_TMA=False, DOT_PRECISION=FLA_TRIL_PRECISION, IS_VARLEN=True, num_warps=4,
@@ -250,9 +250,9 @@ def fla_chunks(scratch, lay, NT, initial, scale):
         IS_VARLEN=True, num_warps=4, num_stages=3,
     )  # fmt: skip
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn.fn[(V // 32, P * HV)](
-        scratch.k, u, w, v_new, g_cum, None, h, initial, final, cu, co, T, H=HV, Hg=H, K=K, V=V, BT=CHUNK, BV=32,
-        USE_G=True, USE_GK=False, USE_INITIAL_STATE=True, STORE_FINAL_STATE=True, SAVE_NEW_VALUE=True, IS_VARLEN=True,
-        USE_EXP2=False, num_warps=4, num_stages=2,
+        scratch.k, u, w, v_new, g_cum, None, h, initial, final, cu, co, None, None, T, H=HV, Hg=H, K=K, V=V, BT=CHUNK,
+        BV=32, USE_G=True, USE_GK=False, USE_INITIAL_STATE=True, STORE_FINAL_STATE=True, SAVE_NEW_VALUE=True,
+        IS_VARLEN=True, STORE_CHECKPOINT=False, USE_EXP2=False, num_warps=4, num_stages=2,
     )  # fmt: skip
     chunk_fwd_kernel_o.fn.fn[(V // 64, NT, HV)](
         scratch.q, scratch.k, v_new, h, g_cum, o, cu, ci, scale, T, H=HV, Hg=H, K=K, V=V, BT=CHUNK, BK=128, BV=64,
@@ -291,7 +291,7 @@ def attention_page() -> int:
     """The tokens per page of an H100 replica's attention as vLLM derives them for Qwen3.8-27B at TP4: the hybrid
     KV cache block that holds a Gated DeltaNet state (Platform._align_hybrid_block_size from FlashAttention's preferred
     block), which FlashAttention-3 takes whole (select_common_block_size)."""
-    attention_bytes = FullAttentionSpec(
+    attention_bytes = AttentionSpec(
         block_size=1, num_kv_heads=KV_HEADS, head_size=HEAD_DIM, dtype=torch.bfloat16
     ).page_size_bytes
     shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(TP, TP * H, TP * HV, K, V, CONV_WIDTH)
@@ -352,7 +352,7 @@ def test_the_split_decode_attention_matches_the_reference():
 
 
 def test_the_split_decode_attention_refuses_a_page_of_a_partial_tile():
-    # the kernel reads whole 64-token tiles of a page (vLLM 0.34's H100 page is thirteen)
+    # the kernel reads whole 64-token tiles of a page (vLLM's H100 page is thirteen)
     HopperExtension.load()
     kv = torch.zeros(KV_BLOCKS, PARTIAL_TILE_PAGE, 1, 2 * HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
     state = HopperFlashAttentionImpl.device_state(kv.device)

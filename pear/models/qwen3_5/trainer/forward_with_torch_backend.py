@@ -1,16 +1,7 @@
-from dataclasses import dataclass
-
 import torch
 
 from verl.models.transformers.qwen3_5 import Qwen3_5CausalLMOutputForPPO
 from verl.utils.ulysses import get_ulysses_sequence_parallel_world_size, ulysses_pad_and_slice_inputs
-
-
-@dataclass
-class HeadLogProbsOutput(Qwen3_5CausalLMOutputForPPO):
-    """verl's fused-forward output with the log-probs at the head ids."""
-
-    head_log_probs: torch.FloatTensor | None = None
 
 
 class ForwardWithTorchBackend:
@@ -30,9 +21,9 @@ class ForwardWithTorchBackend:
         shift_labels: torch.LongTensor | None = None,
         cu_seqlens: torch.LongTensor | None = None,
         cu_seqlens_cpu: torch.LongTensor | None = None,
-        head_ids: torch.LongTensor | None = None,
+        topk_labels: torch.LongTensor | None = None,
         **kwargs,
-    ) -> HeadLogProbsOutput:
+    ) -> Qwen3_5CausalLMOutputForPPO:
         if cu_seqlens is not None:
             kwargs["cu_seqlens"] = cu_seqlens
         if cu_seqlens_cpu is not None:
@@ -57,16 +48,17 @@ class ForwardWithTorchBackend:
                 rolled_labels, position_ids_rmpad=None, sp_size=ulysses_sequence_parallel_size
             )
 
-        # fp32 logits, never stored whole: the labels' log-probs and those of head_ids (score centering's rollout head)
+        # fp32 logits, never stored whole: the labels' log-probs and those of topk_labels (score centering's rollout
+        # head)
         ids = rolled_labels.unsqueeze(-1)
-        if head_ids is not None:
-            ids = torch.cat([ids, head_ids.to(ids.dtype)], dim=-1)
+        if topk_labels is not None:
+            ids = torch.cat([ids, topk_labels.to(ids.dtype)], dim=-1)
         log_probs, entropy = self.lm_head(hidden_states.flatten(0, 1), ids=ids.flatten(0, 1), temperature=temperature)
         log_probs = log_probs.view(ids.shape)
 
-        return HeadLogProbsOutput(
+        return Qwen3_5CausalLMOutputForPPO(
             log_probs=log_probs[..., 0].contiguous(),  # gathered over the SP group, which needs it contiguous
             entropy=entropy.view(rolled_labels.shape),
-            head_log_probs=None if head_ids is None else log_probs[..., 1:],
+            topk_log_probs=None if topk_labels is None else log_probs[..., 1:],
             hidden_states=outputs.hidden_states,
         )

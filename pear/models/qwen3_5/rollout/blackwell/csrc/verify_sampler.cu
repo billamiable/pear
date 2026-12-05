@@ -171,14 +171,14 @@ __global__ void __launch_bounds__(kThreads) vs_chunks(
     count = above_count;
   }
 
-  // exp(x - tmax) as one FFMA and one exp2 each, then at the chunk's max
+  // exp(x - tmax) with the difference taken first, so that the max's term is exactly 1 and no log-prob exceeds 0,
+  // then at the chunk's max
   float s = 0.f;
   if (tmax != -INFINITY) {
-    const float shift = -tmax * kLog2e;
 #pragma unroll
     for (int k = 0; k < kVec; ++k) {
-      s += exp2f(fmaf(v[k].x, kLog2e, shift)) + exp2f(fmaf(v[k].y, kLog2e, shift)) +
-           exp2f(fmaf(v[k].z, kLog2e, shift)) + exp2f(fmaf(v[k].w, kLog2e, shift));
+      s += exp2f(__fsub_rn(v[k].x, tmax) * kLog2e) + exp2f(__fsub_rn(v[k].y, tmax) * kLog2e) +
+           exp2f(__fsub_rn(v[k].z, tmax) * kLog2e) + exp2f(__fsub_rn(v[k].w, tmax) * kLog2e);
     }
   }
   // the thread's NaN and +inf x, read again where its sum is NaN (a NaN or +inf x) or its max -inf (a NaN among -inf

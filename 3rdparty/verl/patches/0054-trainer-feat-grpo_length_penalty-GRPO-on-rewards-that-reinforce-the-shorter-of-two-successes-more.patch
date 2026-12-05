@@ -222,10 +222,10 @@ index 83c2cc8ba4b2ade01306de4a376978dadf766ecd..39d643773d627bdb50c07bcad6a94788
      """An interleaved validation lookup must not overwrite a pending training breakdown."""
      all_zero = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
 diff --git a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
-index 250c56fd2a2af446d4392bb72952d25b6e62be02..18cb6de1e23bf0ef4a83a20ca6b176d84c27a32e 100644
+index b4ad9686c930c182cadde2a62ccdd9167537e4d4..9e0226f98d2ce8447a4658644be2a497b71354e5 100644
 --- a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
 +++ b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
-@@ -15,7 +15,9 @@
+@@ -16,7 +16,9 @@ import math
  from types import SimpleNamespace
  from unittest.mock import MagicMock, patch
  
@@ -235,7 +235,7 @@ index 250c56fd2a2af446d4392bb72952d25b6e62be02..18cb6de1e23bf0ef4a83a20ca6b176d8
  from omegaconf import OmegaConf
  
  from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
-@@ -131,6 +133,30 @@ def test_builtin_filter_groups_uses_default_inflight_limit():
+@@ -217,6 +219,30 @@ def test_builtin_filter_groups_uses_default_inflight_limit():
      assert sampler.max_inflight_gen_batches == 1
  
  
@@ -305,10 +305,10 @@ index 1c303c9db19068db459ca290a5b6aaeff6f0c242..3f874604588967aa8af6761a991b8cfd
 +    # the final outputs shaped 1/3 and 1, a group of successes centered on its mean 2/3
 +    assert result.batch["advantages"][:, 0].tolist() == pytest.approx([-1 / 3, -1 / 3, 1 / 3])
 diff --git a/verl/trainer/config/algorithm.py b/verl/trainer/config/algorithm.py
-index 88f0a7a9d4940b9aaa23e49b3d130ae1780e28cf..ab20b7721e1c0c48e92876a44367480c17a2c24c 100644
+index 5e37f8eacf51beec42bc6d3d093c4d4eb4875429..302f3642e9c8176e5d5083653c10dd784a774261 100644
 --- a/verl/trainer/config/algorithm.py
 +++ b/verl/trainer/config/algorithm.py
-@@ -748,3 +748,6 @@ class AlgoConfig(BaseConfig):
+@@ -750,3 +750,6 @@ class AlgoConfig(BaseConfig):
      # gdpo_reward_weights: per-dimension weights for aggregation (default: equal weights).
      gdpo_reward_keys: Optional[list[str]] = None
      gdpo_reward_weights: Optional[list[float]] = None
@@ -316,7 +316,7 @@ index 88f0a7a9d4940b9aaa23e49b3d130ae1780e28cf..ab20b7721e1c0c48e92876a44367480c
 +    # success (a success r times as long keeps r ** -length_penalty_coeff of its reward), required by that estimator.
 +    length_penalty_coeff: Optional[float] = None
 diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
-index a2724d4f9936e75a09ddb700c69f725fb0b799ec..c0b83be036f15aa52c8cae01d1cb34a038d9d97f 100644
+index afa86c25ba370c45dbf84b2597876ab817485fca..b25617b75b86edf49306f29ef2ada2dcd33cd801 100644
 --- a/verl/trainer/ppo/core_algos.py
 +++ b/verl/trainer/ppo/core_algos.py
 @@ -20,6 +20,7 @@ implement PPO-like algorithms.
@@ -440,7 +440,7 @@ index a2724d4f9936e75a09ddb700c69f725fb0b799ec..c0b83be036f15aa52c8cae01d1cb34a0
  def compute_grpo_passk_outcome_advantage(
      token_level_rewards: torch.Tensor,
 diff --git a/verl/trainer/ppo/v1/replay_buffer.py b/verl/trainer/ppo/v1/replay_buffer.py
-index 3ac70b5c5d257d5143b70559c92ecab7fe8e26e4..238ec31da2f93f9f2206e7d2f56a5bbf61e191f3 100644
+index 8e7dfb4192bb7c0b20d03ecabe21d1437707670c..a01efb9af0b0fa28574fdb8551c2eb819a0387ca 100644
 --- a/verl/trainer/ppo/v1/replay_buffer.py
 +++ b/verl/trainer/ppo/v1/replay_buffer.py
 @@ -17,6 +17,7 @@ import time
@@ -451,7 +451,7 @@ index 3ac70b5c5d257d5143b70559c92ecab7fe8e26e4..238ec31da2f93f9f2206e7d2f56a5bbf
  import transfer_queue as tq
  from omegaconf import DictConfig
  from transfer_queue import KVBatchMeta
-@@ -128,6 +129,10 @@ class ReplayBuffer:
+@@ -129,6 +130,10 @@ class ReplayBuffer:
          filter_groups_metric (str, optional): DAPO group-filtering metric. ``"reward"`` reads the canonical
              pre-KL reward from ``rm_scores``; other names read each trajectory's
              ``extra_fields.reward_extra_info``. ``None`` disables DAPO filtering.
@@ -462,7 +462,7 @@ index 3ac70b5c5d257d5143b70559c92ecab7fe8e26e4..238ec31da2f93f9f2206e7d2f56a5bbf
          train_batch_size (int, optional): Prompt count represented by one Sync DAPO in-flight batch.
          gen_batch_size (int, optional): Dataloader fetch granularity for refill dispatches.
          max_inflight_gen_batches (int): Maximum Sync DAPO prompt batches concurrently pending or running.
-@@ -144,6 +149,7 @@ class ReplayBuffer:
+@@ -145,6 +150,7 @@ class ReplayBuffer:
          poll_interval: float = 2.0,
          refill_fn=None,
          filter_groups_metric: str | None = None,
@@ -470,7 +470,7 @@ index 3ac70b5c5d257d5143b70559c92ecab7fe8e26e4..238ec31da2f93f9f2206e7d2f56a5bbf
          train_batch_size: int | None = None,
          gen_batch_size: int | None = None,
          max_inflight_gen_batches: int = 1,
-@@ -157,6 +163,7 @@ class ReplayBuffer:
+@@ -158,6 +164,7 @@ class ReplayBuffer:
          self.poll_interval = poll_interval
          self.refill_fn = refill_fn
          self.filter_groups_metric = filter_groups_metric
@@ -478,7 +478,7 @@ index 3ac70b5c5d257d5143b70559c92ecab7fe8e26e4..238ec31da2f93f9f2206e7d2f56a5bbf
          self.train_batch_size = train_batch_size
          self.gen_batch_size = gen_batch_size
          self.max_inflight_gen_batches = max_inflight_gen_batches
-@@ -263,7 +270,8 @@ class ReplayBuffer:
+@@ -266,7 +273,8 @@ class ReplayBuffer:
              self._dapo_classification_cache[partition_id].pop(uid, None)
  
      def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
@@ -488,7 +488,7 @@ index 3ac70b5c5d257d5143b70559c92ecab7fe8e26e4..238ec31da2f93f9f2206e7d2f56a5bbf
  
          Returns the filtered uids and a ``{shared_metric_value: group_count}`` breakdown built in the
          same scope, so the diagnostic (which reward level the no-signal groups collapse to) travels
-@@ -311,14 +319,60 @@ class ReplayBuffer:
+@@ -314,14 +322,60 @@ class ReplayBuffer:
                  f"{sorted(missing_metric_uids)[:5]}"
              )
  
@@ -550,7 +550,7 @@ index 3ac70b5c5d257d5143b70559c92ecab7fe8e26e4..238ec31da2f93f9f2206e7d2f56a5bbf
      def _on_group_judged(self, partition_id: str, uid: str, values: list[float]) -> None:
          """Hook called once per newly finished group with its sessions' DAPO metric values. Does nothing by default."""
  
-@@ -538,9 +592,7 @@ class ReplayBufferAsync(ReplayBuffer):
+@@ -541,9 +595,7 @@ class ReplayBufferAsync(ReplayBuffer):
              return set()
          prompt_global_steps = self.prompt_global_steps[partition_id]
          terminal_keys = self.finished_keys[partition_id]
@@ -562,7 +562,7 @@ index 3ac70b5c5d257d5143b70559c92ecab7fe8e26e4..238ec31da2f93f9f2206e7d2f56a5bbf
      def _terminal_eviction_reasons(
          self, global_steps: int, partition_id: str
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index 46cfaee7043a43d29bbc5675673e6fa8ea3d4877..bb9d60e78ab21f9be4a960dfacfc151088a050df 100644
+index a63f3c5c2bc449a4b5d17ef31d0e4f301fb42206..16bc545ed8adab8ac442007427ad53df0b2c4c1d 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
 @@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
@@ -574,15 +574,15 @@ index 46cfaee7043a43d29bbc5675673e6fa8ea3d4877..bb9d60e78ab21f9be4a960dfacfc1510
  
  import numpy as np
  import ray
-@@ -184,6 +184,7 @@ class PPOTrainer(ABC):
-             sync_refill_failed_groups = bool(sampler_config.get("sync_refill_failed_groups", False))
+@@ -198,6 +198,7 @@ class PPOTrainer(ABC):
+                 )
              replay_buffer_kwargs.update(
                  filter_groups_metric=filter_groups_metric,
 +                filter_groups_advantage_fn=self._resolve_filter_groups_advantage_fn(),
                  sync_refill_failed_groups=sync_refill_failed_groups,
+                 poll_interval=poll_interval,
              )
-             if sampler_cls is ReplayBuffer:
-@@ -236,6 +237,16 @@ class PPOTrainer(ABC):
+@@ -251,6 +252,16 @@ class PPOTrainer(ABC):
              )
          return str(filter_metric)
  
@@ -600,10 +600,10 @@ index 46cfaee7043a43d29bbc5675673e6fa8ea3d4877..bb9d60e78ab21f9be4a960dfacfc1510
          """Initialize all components of the trainer.
  
 diff --git a/verl/trainer/ppo/v1/utils.py b/verl/trainer/ppo/v1/utils.py
-index e9dec3134a3c70b945e6abd03cd5b6e5924fce2e..cd5d4447f94dcb3af9f7fa532a2858170845aff9 100644
+index 3169d280199bea885b2a2dfd8894391c79c933c4..9d4318be1b1c9af0f7ffd1da72fbe08da8e454a1 100644
 --- a/verl/trainer/ppo/v1/utils.py
 +++ b/verl/trainer/ppo/v1/utils.py
-@@ -158,13 +158,13 @@ def compute_advantage_for_multi_trajectories(
+@@ -159,13 +159,13 @@ def compute_advantage_for_multi_trajectories(
      """Compute GRPO advantages from each session's final output. For non-GRPO
      estimators, such as GAE, are delegated to the original compute_advantage() unchanged.
  

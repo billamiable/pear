@@ -6,18 +6,15 @@ from pear.models.kernels import RolloutKernels, TrainingKernels
 from repository import REPO
 from verl.utils.import_utils import load_class_from_fqn
 
+KERNELS = "pear.models.qwen3_5.trainer.training_kernels.Qwen3_5TrainingKernels"
 # as the recipes compose pear/models/qwen3_5/config.yaml
-FAMILY_CONFIG = "+qwen3_5=config"
+FAMILY_CONFIG = ["+qwen3_5=config"]
 # what the family's config sets on top of pear/configs/base.yaml, as overrides
 OVERRIDES = [
     "data.image_patch_size=16",
     "data.pixel_dtype=bf16",
     "actor_rollout_ref.model.use_fused_kernels=True",
     "+actor_rollout_ref.model.liger_kwargs.rms_norm=false",
-    "+actor_rollout_ref.actor.fsdp_config.mixed_precision="
-    "{fp32_modules: [model.visual], fp32_modules_tf32: true, fp32_residual: true}",
-    "actor_rollout_ref.actor.fsdp_config.kernels=pear.models.qwen3_5.trainer.training_kernels.Qwen3_5TrainingKernels",
-    "actor_rollout_ref.actor.fsdp_config.use_gpu_backend=true",
     "actor_rollout_ref.rollout.dtype=bfloat16",
     "actor_rollout_ref.rollout.fp32_modules=[visual,A_log]",
     "actor_rollout_ref.rollout.kernels=pear.models.qwen3_5.rollout.rollout_kernels.Qwen3_5RolloutKernels",
@@ -26,6 +23,13 @@ OVERRIDES = [
     "+actor_rollout_ref.rollout.engine_kwargs.vllm.mm_encoder_attn_backend=TORCH_SDPA",
     "+actor_rollout_ref.rollout.engine_kwargs.vllm.mm_device_do_normalize=false",
     "+actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides={head_dtype: float32}",
+]
+# and what it sets on the VeOmni engine: the training kernels and the fp32 parts
+ENGINE_OVERRIDES = [
+    "actor_rollout_ref.actor.veomni.fp32_modules=[model.visual]",
+    "actor_rollout_ref.actor.veomni.fp32_modules_tf32=true",
+    "actor_rollout_ref.actor.veomni.fp32_residual=true",
+    f"actor_rollout_ref.actor.veomni.kernels={KERNELS}",
 ]
 
 
@@ -41,16 +45,29 @@ class TrainerConfig:
         return OmegaConf.to_container(config, resolve=False)
 
 
+def test_the_training_s_actor_trains_on_the_veomni_engine():
+    actor = TrainerConfig.of([])["actor_rollout_ref"]["actor"]
+
+    assert actor["strategy"] == "veomni"
+    assert actor["veomni"]["_target_"] == "pear.trainer.config.PearVeOmniEngineConfig"
+
+
 def test_the_family_config_is_the_trainer_config_with_the_family_s_overrides():
-    assert TrainerConfig.of([FAMILY_CONFIG]) == TrainerConfig.of(OVERRIDES)
+    assert TrainerConfig.of(FAMILY_CONFIG) == TrainerConfig.of(ENGINE_OVERRIDES + OVERRIDES)
 
 
-def test_one_override_turns_the_training_kernels_gpu_backend_off():
-    config = TrainerConfig.of([FAMILY_CONFIG, "actor_rollout_ref.actor.fsdp_config.use_gpu_backend=false"])
+def test_two_overrides_turn_the_training_kernels_off_and_keep_the_fp32_vision_tower():
+    config = TrainerConfig.of(
+        [
+            *FAMILY_CONFIG,
+            "actor_rollout_ref.actor.veomni.kernels=null",
+            "actor_rollout_ref.actor.veomni.fp32_residual=false",
+        ]
+    )
 
-    fsdp_config = config["actor_rollout_ref"]["actor"]["fsdp_config"]
-    assert fsdp_config["use_gpu_backend"] is False
-    assert fsdp_config["kernels"] == "pear.models.qwen3_5.trainer.training_kernels.Qwen3_5TrainingKernels"
+    engine_config = config["actor_rollout_ref"]["actor"]["veomni"]
+    assert (engine_config["kernels"], engine_config["fp32_residual"]) == (None, False)
+    assert engine_config["fp32_modules"] == ["model.visual"]
     assert (
         config["actor_rollout_ref"]["rollout"]["kernels"]
         == "pear.models.qwen3_5.rollout.rollout_kernels.Qwen3_5RolloutKernels"
@@ -58,9 +75,9 @@ def test_one_override_turns_the_training_kernels_gpu_backend_off():
 
 
 def test_the_family_config_names_the_familys_classes():
-    config = TrainerConfig.of([FAMILY_CONFIG])
-    fsdp_config = config["actor_rollout_ref"]["actor"]["fsdp_config"]
+    config = TrainerConfig.of(FAMILY_CONFIG)
+    engine_config = config["actor_rollout_ref"]["actor"]["veomni"]
     rollout_config = config["actor_rollout_ref"]["rollout"]
 
-    assert issubclass(load_class_from_fqn(fsdp_config["kernels"], "fsdp_config.kernels"), TrainingKernels)
+    assert issubclass(load_class_from_fqn(engine_config["kernels"], "kernels"), TrainingKernels)
     assert issubclass(load_class_from_fqn(rollout_config["kernels"], "rollout.kernels"), RolloutKernels)

@@ -28,6 +28,9 @@ MAX_REQUESTS = 128  # request-state slots, at least
 BONUS_DRAFT = 12345  # a draft its row accepts, before a bonus row
 DOMINANT_LOGIT = 60.0  # that draft's logit: its probability rounds to 1 in fp32
 NONFINITE_REQUESTS = ["a-finite-request", "the-request"]  # the step's requests: random rows, then rows of a kind
+PEAKED_LEVELS = [0.0, 25.0, 50.0]  # the peaked rows' absolute logit levels
+PEAKED_MAX_LEAD = 40.0  # their drafts' lead over the background, from 0 to this across the rows
+VERL_LOGPROB_LIMIT = 1e-6  # the largest log-prob verl's top-K check takes (extract_response_topk_logprobs)
 
 
 class VerifyBatch:
@@ -176,6 +179,25 @@ class TestVerifySampler:
 
         assert torch.equal(ids[:, 1:].long(), ref_ids[:, 1:])
         assert (logprobs[:, 1:] - ref_logprobs[:, 1:]).abs().max().item() < 1e-5
+
+    @pytest.mark.parametrize("level", PEAKED_LEVELS)
+    def test_peaked_rows_log_probs_stay_at_or_below_zero(self, level):
+        # drafts far above the background, as MTP drafting makes them, at a language model's logit levels: the row
+        # maximum's log-prob is 0 up to the log's own error
+        generator = torch.Generator("cuda").manual_seed(4)
+        batch = VerifyBatch(64, 3, generator)
+        drafts = batch.input_ids.long().view(batch.n, batch.k + 1)
+        # a row's draft is the next row's input; the last row of a request gets a token of its own
+        targets = torch.cat([drafts[:, 1:], drafts[:, :1].roll(1, 0)], dim=1).flatten()
+        rows = torch.arange(batch.num_logits, device="cuda")
+        batch.logits[rows, targets] += torch.linspace(0, PEAKED_MAX_LEAD, batch.num_logits, device="cuda")
+        batch.logits += level
+        _, _, _, ids, logprobs, _, _ = batch.kernels(None)
+        torch.cuda.synchronize()
+
+        reference = torch.log_softmax(batch.logits.double(), dim=-1).gather(-1, ids.long())
+        assert logprobs.max().item() <= VERL_LOGPROB_LIMIT
+        assert (logprobs.double() - reference).abs().max().item() < 1e-5
 
     def test_ties_and_undecided_ranks(self):
         # rows of many equal values: the radix-select path (any of the tied tokens may fill the list, as torch.topk's),

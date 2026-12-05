@@ -13,10 +13,10 @@ refill policy or its own metrics without copying the methods around them.
  1 file changed, 33 insertions(+), 13 deletions(-)
 
 diff --git a/verl/trainer/ppo/v1/replay_buffer.py b/verl/trainer/ppo/v1/replay_buffer.py
-index da3b560fcfe2e08a4e21f3c397ec00a705fd7fba..3ac70b5c5d257d5143b70559c92ecab7fe8e26e4 100644
+index 1886a6bf77a44831c69d767965a16bc5f95c742f..8e7dfb4192bb7c0b20d03ecabe21d1437707670c 100644
 --- a/verl/trainer/ppo/v1/replay_buffer.py
 +++ b/verl/trainer/ppo/v1/replay_buffer.py
-@@ -217,23 +217,27 @@ class ReplayBuffer:
+@@ -220,23 +220,27 @@ class ReplayBuffer:
                  if tag.get("is_prompt", False):
                      # see: [GRPO group sampling control]
                      self.prompt_global_steps[partition_id][key] = tag["global_steps"]
@@ -55,7 +55,7 @@ index da3b560fcfe2e08a4e21f3c397ec00a705fd7fba..3ac70b5c5d257d5143b70559c92ecab7
      @staticmethod
      def _metrics_prefix(partition_id: str) -> str:
          return "training" if partition_id == "train" else "validation"
-@@ -310,10 +314,14 @@ class ReplayBuffer:
+@@ -313,10 +317,14 @@ class ReplayBuffer:
          for uid in new_finished_uids:
              values = metrics_by_uid[uid]
              classification_cache[uid] = float(values[0]) if len(values) > 1 and float(np.std(values)) == 0.0 else None
@@ -70,7 +70,7 @@ index da3b560fcfe2e08a4e21f3c397ec00a705fd7fba..3ac70b5c5d257d5143b70559c92ecab7
      def _terminal_eviction_reasons(
          self, global_steps: int, partition_id: str
      ) -> tuple[set[str], set[str], set[str], Counter]:
-@@ -561,6 +569,16 @@ class ReplayBufferAsync(ReplayBuffer):
+@@ -564,6 +572,16 @@ class ReplayBufferAsync(ReplayBuffer):
  
          return len(sampleable_keys) >= batch_size
  
@@ -87,7 +87,7 @@ index da3b560fcfe2e08a4e21f3c397ec00a705fd7fba..3ac70b5c5d257d5143b70559c92ecab7
      def get_sampleable_count(self, global_steps: int, partition_id: str) -> int:
          """Return the current number of terminal groups eligible for sampling."""
          self._sync_metadata_from_transfer_queue()
-@@ -585,8 +603,10 @@ class ReplayBufferAsync(ReplayBuffer):
+@@ -588,8 +606,10 @@ class ReplayBufferAsync(ReplayBuffer):
              )
              if evicted_uids:
                  _accumulate_eviction_metrics(eviction_metrics, metrics, stale_count)

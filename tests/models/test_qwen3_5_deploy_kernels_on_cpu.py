@@ -36,6 +36,7 @@ from pear.models.qwen3_5.deploy.rtx_blackwell.nvfp4.rtxpro6000.extension import 
 )
 from pear.models.qwen3_5.deploy.rtx_blackwell.nvfp4.rtxpro6000.schedule import Schedule
 from repository import REPO
+from server_recipe import ServerRecipeConfig
 
 GB300 = DeviceCapability(10, 3)
 RTX_5090 = DeviceCapability(12, 0)
@@ -320,6 +321,15 @@ def test_the_memory_plan_takes_its_own_options_only(monkeypatch, options, is_val
     else:
         with pytest.raises(ValueError, match="graphs"):
             MemoryPlan.options()
+
+
+def test_on_the_rtx_5090_the_window_fits_an_fp8_kv_cache_beside_weights_in_host_memory():
+    config = ServerRecipeConfig.of("rtx5090")
+
+    assert config.engine.kv_cache_dtype == "fp8_e4m3"
+    assert config.engine.max_model_len < ServerRecipeConfig.of("gb300").engine.max_model_len
+    assert config.engine.compilation_config.cudagraph_capture_sizes == [1, 4, 8]
+    assert set(config.env.PEAR_DEPLOY_MEMORY_PLAN.split(",")) == set(MemoryPlan.OPTIONS)
 
 
 def test_the_family_deploy_config_names_the_familys_classes():

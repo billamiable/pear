@@ -35,8 +35,17 @@ AARCH64_MARKER = "platform_machine == 'aarch64'"  # a GB300's machine type, to w
 JIT_CACHE_PIN = re.compile(r"(?m)^(flashinfer-jit-cache[\w-]*)==(\S+) ; (.+)$")
 # the extras of pyproject.toml, by name
 EXTRAS = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["optional-dependencies"]
-# FlashInfer's own index, the one place that has flashinfer-cubin at this version, publishes no hashes
-PINS_WITHOUT_HASH = {"verl": {"flashinfer-cubin"}, "server": {"flashinfer-cubin"}}
+# what indexes that publish no hashes carry: FlashInfer's own, the one place that has flashinfer-cubin at this version,
+# and vLLM's index of a commit's wheels
+PINS_WITHOUT_HASH = {"verl": {"flashinfer-cubin", "vllm"}, "server": {"flashinfer-cubin"}}
+# the versions and commits of the installation, by name (scripts/install/versions.env)
+VERSION_BY_NAME = dict(
+    line.split("=", 1)
+    for line in (INSTALL_DIR / "versions.env").read_text().splitlines()
+    if "=" in line and not line.startswith("#")
+)
+# the commit's hash in the local label of vLLM's wheel of a commit
+VLLM_COMMIT_LABEL = re.compile(r"(?m)^vllm==\S+\+g([0-9a-f]+)$")
 # what the Mesa prefix and the ImageMagick prefix hold at different versions
 CONDA_PACKAGES_OF_TWO_VERSIONS = {"xorg-libx11", "xorg-libxrender"}
 
@@ -107,9 +116,9 @@ def test_flashinfer_s_kernels_are_pinned_at_flashinfer_s_version():
     assert versions["flashinfer-cubin"] == versions["flashinfer-python"]
 
 
-def test_flashinfer_s_jit_modules_are_pinned_at_its_version_for_torch_s_cuda_build_on_a_gb300_only():
+def test_flashinfer_s_jit_modules_are_pinned_at_its_version_for_their_index_s_cuda_build_on_a_gb300_only():
     # FlashInfer's index files the modules under the CUDA build's tag; x86_64 machines build them at first use
-    cuda_tag = re.search(r"(?m)^CUDA_TAG=(\S+)$", (INSTALL_DIR / "versions.env").read_text())[1]
+    cuda_tag = re.search(r"(?m)^FLASHINFER_JIT_CACHE_CUDA_TAG=(\S+)$", (INSTALL_DIR / "versions.env").read_text())[1]
     flashinfer_version = PinFile.of_environment("verl")["flashinfer-python"]
 
     pins = JIT_CACHE_PIN.findall((ENVIRONMENT_DIRS["verl"] / "constraints.in").read_text())
@@ -131,3 +140,18 @@ def test_the_two_conda_prefixes_share_one_list_and_differ_in_two_packages():
 
     assert mesa_names & imagemagick_names == CONDA_PACKAGES_OF_TWO_VERSIONS
     assert not common_names & (mesa_names | imagemagick_names)
+
+
+def test_the_training_environment_pins_vllm_s_wheel_of_the_commit_its_index_serves():
+    pinned_label = VLLM_COMMIT_LABEL.search((ENVIRONMENT_DIRS["verl"] / "constraints.in").read_text())[1]
+
+    assert VERSION_BY_NAME["VLLM_COMMIT"].startswith(pinned_label)
+
+
+def test_veomni_is_installed_at_the_commit_verl_pins_it_at():
+    verl_sources = tomllib.loads((REPO / "3rdparty/verl/src/pyproject.toml").read_text())["tool"]["uv"]["sources"]
+
+    assert (verl_sources["veomni"]["git"], verl_sources["veomni"]["rev"]) == (
+        VERSION_BY_NAME["VEOMNI_URL"],
+        VERSION_BY_NAME["VEOMNI_COMMIT"],
+    )

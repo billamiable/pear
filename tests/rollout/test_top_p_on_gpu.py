@@ -5,8 +5,6 @@ import torch
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
 
-from pear.rollout.top_p import ExactMaxTopP
-
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the top-p kernels need a GPU")
 
 DEVICE = torch.device("cuda")
@@ -27,14 +25,8 @@ FLOOR_LOGIT = -1e4  # every other token of a few-token row: probability 0 in fp3
 FLOOR_ROW = (0.2, 0.4, 0.37, 0.03)  # that row's tokens' probabilities: top-p 0.95 keeps the first three
 
 
-@pytest.fixture(scope="module", autouse=True)
-def exact_max_top_p():
-    ExactMaxTopP.install()
-
-
 class TopPMasks:
-    """The tokens of each row that vLLM's Triton top-p keeps (PEAR's exact-max copy for a batch without top-k), and
-    those of its exact nucleus."""
+    """The tokens of each row that vLLM's Triton top-p keeps, and those of its exact nucleus."""
 
     @staticmethod
     def kept(logits: torch.Tensor, top_p: float) -> torch.Tensor:
@@ -52,7 +44,7 @@ class TopPMasks:
 
 
 @pytest.mark.parametrize("top_p", TOP_PS)
-def test_the_exact_max_top_p_keeps_as_many_tokens_as_vllm_s_sort_reference_on_random_rows(top_p):
+def test_the_triton_top_p_keeps_as_many_tokens_as_vllm_s_sort_reference_on_random_rows(top_p):
     # vLLM's own test's rows
     generator = torch.Generator(DEVICE).manual_seed(SEED)
     logits = torch.randn(ROWS, VOCAB, generator=generator, device=DEVICE)
@@ -60,8 +52,8 @@ def test_the_exact_max_top_p_keeps_as_many_tokens_as_vllm_s_sort_reference_on_ra
 
     counts = TopPMasks.kept(logits, top_p).sum(dim=1)
 
-    # vLLM's criterion for its Triton top-p (vLLM 0.34's tests/v1/sample/test_topk_topp_sampler.py:196-205): the
-    # kernel's pivot search stops after a fixed number of halvings, inside a flat row's boundary
+    # vLLM's criterion for its Triton top-p (tests/v1/sample/test_topk_topp_sampler.py, _compare_results): the
+    # probability sums round apart at a flat row's boundary
     reference_counts = (apply_top_k_top_p_pytorch(logits.clone(), None, p) > -math.inf).sum(dim=1)
     difference = (counts - reference_counts).abs().max().item()
     assert difference <= MAX_COUNT_DIFFERENCE or difference < MAX_COUNT_FRACTION * reference_counts.max().item()
