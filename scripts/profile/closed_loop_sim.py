@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from pear.agent_loop.episode import Episode
+from pear.sim.profile_latency import mark
 from pear.agent_loop.protocol import JsonBlockProtocol
 
 REMINDER = "The current camera frames follow. End your response with one json block containing the next action."
@@ -84,6 +85,8 @@ def main():
                     obs = env.open()
                 else:
                     obs = env.step(action)
+                if not initial:
+                    mark("sim_returned", outcome=obs["outcome"], steps=obs["executed"])
                 service_s = time.monotonic() - start
                 if not initial:
                     episode.update(obs)

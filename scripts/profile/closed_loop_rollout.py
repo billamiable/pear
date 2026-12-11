@@ -16,6 +16,7 @@ from PIL import Image
 from transformers import AutoModelForImageTextToText, AutoProcessor, GenerationConfig, LogitsProcessor
 
 from pear.agent_loop.protocol import JsonBlockProtocol
+from pear.sim.profile_latency import mark
 
 REMINDER = "The current camera frames follow. End your response with one json block containing the next action."
 
@@ -76,6 +77,7 @@ class VllmBackend:
         self.image_token = tokenizer.convert_tokens_to_ids("<|image_pad|>")
         self.version = vllm.__version__
         self.params = vllm.SamplingParams
+        self.latency_only = args.latency_only
         self.model = vllm.LLM(
             model=str(args.weights), dtype="bfloat16", max_model_len=args.context, max_num_seqs=1,
             gpu_memory_utilization=0.90, enforce_eager=True, max_logprobs=32,
@@ -96,7 +98,7 @@ class VllmBackend:
         assert prompt.count(self.image_token) == len(images)
         params = self.params(
             max_tokens=limit, min_tokens=limit if fixed else 0, seed=seed,
-            temperature=0.0 if warmup else 1.0, logprobs=None if warmup else 32,
+            temperature=0.0 if warmup else 1.0, logprobs=None if warmup or self.latency_only else 32,
         )
         data = {"prompt_token_ids": prompt, "multi_modal_data": {"image": images}}
         finished = Event()
@@ -111,8 +113,12 @@ class VllmBackend:
         monitor.start()
         try:
             start = time.monotonic()
+            if not warmup:
+                mark("model_submit")
             result = self.model.generate(data, params, use_tqdm=False)[0]
             elapsed = time.monotonic() - start
+            if not warmup:
+                mark("tool_generated", ttft_s=result.metrics.first_token_latency)
         finally:
             finished.set()
             monitor.join()
@@ -122,7 +128,7 @@ class VllmBackend:
         output = result.outputs[0]
         tokens = torch.tensor(output.token_ids, dtype=torch.long)
         chosen, top_ids, top_probs = [], [], []
-        for token, scores in zip(output.token_ids, output.logprobs, strict=True):
+        for token, scores in zip(output.token_ids, output.logprobs or [], strict=not self.latency_only):
             ranked = sorted(
                 ((index, item) for index, item in scores.items() if item.rank <= 32),
                 key=lambda pair: pair[1].rank,
@@ -251,6 +257,7 @@ def rollout(args):
         append_event(events, {"phase": "sim_ready", "startup_s": readiness.get("startup_s"),
                               "call_wait_s": readiness["round_trip_s"]})
         obs = request(process, {"op": "open", "env": args.env})
+        mark("observation_received", turn=0, images=len(obs["images"]))
         append_event(events, {
             "phase": "open", "observation_state": obs["observation"]["state"],
             **{k: obs[k] for k in ("service_s", "encoding_s", "round_trip_s", "response_bytes", "cameras")},
@@ -339,9 +346,10 @@ def rollout(args):
                     "peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
                 }
             generated_total += token_ids.numel()
-            assert chosen.shape == token_ids.shape and torch.isfinite(chosen).all()
-            matching = heads == token_ids[:, None]
-            assert torch.allclose(head_probs[matching], chosen[matching.any(-1)], atol=1e-5)
+            if not args.latency_only:
+                assert chosen.shape == token_ids.shape and torch.isfinite(chosen).all()
+                matching = heads == token_ids[:, None]
+                assert torch.allclose(head_probs[matching], chosen[matching.any(-1)], atol=1e-5)
             raw = processor.tokenizer.decode(token_ids, skip_special_tokens=False)
             _, sep, answer = raw.rpartition("</think>")
             close_id = processor.tokenizer.convert_tokens_to_ids("</think>")
@@ -353,14 +361,15 @@ def rollout(args):
                 "prepare_s": prep, "sample_seed": sample_seed, **sample_stats,
                 "stop_token": int(token_ids[-1]) in stop_ids,
             }
-            torch.save({
-                "inputs": {key: tensor for key, tensor in inputs.items() if key != "pixel_values"},
-                "image_files": [item["profile_path"] for message in messages
-                                if isinstance(message["content"], list) for item in message["content"]
-                                if item["type"] == "image"],
-                "response": token_ids, "generated_mask": torch.ones_like(token_ids, dtype=torch.bool),
-                "rollout_logprobs": chosen, "rollout_topk_ids": heads, "rollout_topk_logprobs": head_probs,
-            }, out / f"turn-{turn:03d}.pt")
+            if not args.latency_only:
+                torch.save({
+                    "inputs": {key: tensor for key, tensor in inputs.items() if key != "pixel_values"},
+                    "image_files": [item["profile_path"] for message in messages
+                                    if isinstance(message["content"], list) for item in message["content"]
+                                    if item["type"] == "image"],
+                    "response": token_ids, "generated_mask": torch.ones_like(token_ids, dtype=torch.bool),
+                    "rollout_logprobs": chosen, "rollout_topk_ids": heads, "rollout_topk_logprobs": head_probs,
+                }, out / f"turn-{turn:03d}.pt")
             if args.fixed_decode_tokens:
                 end_reason = "fixed_decode_probe"
                 append_event(events, record)
@@ -379,7 +388,9 @@ def rollout(args):
                 end_reason = "context_budget" if not record["stop_token"] else "parse"
                 append_event(events, record)
                 break
+            mark("tool_parsed", turn=turn)
             obs = request(process, {"op": "step", "action": action})
+            mark("observation_received", turn=turn + 1, images=len(obs["images"]))
             turns += 1
             record.update({k: obs[k] for k in ("service_s", "encoding_s", "round_trip_s", "response_bytes")})
             record.update({
@@ -431,6 +442,7 @@ def main():
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--location", required=True)
     p.add_argument("--engine", choices=("transformers", "vllm"), default="transformers")
+    p.add_argument("--latency-only", action="store_true", help="Skip training logprobs and trajectory tensor capture.")
     p.add_argument("--context", type=int, default=256000)
     p.add_argument("--turn-limit", type=int, default=220)
     p.add_argument("--turn-token-limit", type=int, default=0)
@@ -439,6 +451,8 @@ def main():
     p.add_argument("sim_command", nargs=argparse.REMAINDER)
     args = p.parse_args()
     args.sim_command = args.sim_command[1:] if args.sim_command[:1] == ["--"] else args.sim_command
+    if args.latency_only and (args.engine != "vllm" or args.warmup_decode_tokens):
+        p.error("--latency-only requires vLLM and no warmup inside the measured episode")
     if not args.sim_command:
         p.error("a simulator command after -- is required")
     rollout(args)

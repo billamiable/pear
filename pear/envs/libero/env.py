@@ -136,12 +136,20 @@ class LiberoEnv(StatelessEnv):
         if len(history) > max_step_n:
             raise ValueError(f"{len(history)} history actions exceed the {self.suite} budget of {max_step_n} steps")
 
+        from pear.sim.profile_latency import mark
+
         try:
+            if action is not None:
+                mark("scene_open_start", replay_steps=len(history))
             observation = self._open_scene()
+            if action is not None:
+                mark("scene_open_end")
 
             for native_action in history:  # as executed: no discretization of the gripper (0 holds it)
                 observation = self._step(native_action)
 
+            if action is not None:
+                mark("replay_end")
             actions: list[list[float]] = []
             rewards: list[float] = []
             outcome = None
@@ -151,6 +159,7 @@ class LiberoEnv(StatelessEnv):
                     observation, actions, rewards, done, outcome = MotionController(
                         self.scene, observation, action
                     ).move(max_step_n - len(history))
+                    mark("motion_end", outcome=outcome, steps=len(actions))
 
             result: EnvResult = {
                 "images": None,  # the frames come below, while the episode goes on
@@ -167,6 +176,8 @@ class LiberoEnv(StatelessEnv):
                 ),
             }
             if not done:
+                if action is not None:
+                    mark("render_start")
                 if len(history) or actions:  # the reset rendered its last step, the replay and the action nothing
                     observation = self.scene.env._get_observations(force_update=True)
 
@@ -179,9 +190,13 @@ class LiberoEnv(StatelessEnv):
                     )
                     for camera in self.CAMERAS
                 ]
+                if action is not None:
+                    mark("render_end")
         finally:
             self._close_scene()  # drop the EGL renderer and the MuJoCo scene: idle episodes hold no memory
 
+        if action is not None:
+            mark("scene_closed")
         return result
 
     def _bind_rendering(self):

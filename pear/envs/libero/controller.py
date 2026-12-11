@@ -52,6 +52,7 @@ class MotionController:
 
     def __init__(self, scene: Any, observation: dict[str, np.ndarray], action: dict[str, Any]) -> None:
         import robosuite.utils.transform_utils as T
+        from pear.sim.profile_latency import mark
 
         self.scene = scene  # the episode's OffScreenRenderEnv
         self.gripper = scene.robots[0].gripper
@@ -77,6 +78,8 @@ class MotionController:
             None if self.opening_target is None else self.GRIP_SPAN_CM * (self.opening_target + 1.0) / 2.0
         )
 
+        mark("pose_ready", position_m=self.pos_target.tolist(), quaternion_xyzw=self.quat_target.tolist())
+
         # the robot after the last step, and the progress toward the targets so far
         self.observation = observation
         self.pos, self.quat, self.gap = self._tool(observation)
@@ -92,8 +95,12 @@ class MotionController:
         actions: list[list[float]] = []
         rewards: list[float] = []
 
-        for _ in range(min(self.MAX_ACTION_STEP_N, budget)):
+        from pear.sim.profile_latency import mark
+
+        for index in range(min(self.MAX_ACTION_STEP_N, budget)):
             native_action = np.concatenate([self._arm_offsets(), [self._grip_direction()]])
+            if index == 0:
+                mark("first_control")
             self.observation, reward, done, _ = self.scene.step(native_action)
             actions.append(native_action.tolist())
             rewards.append(float(reward))

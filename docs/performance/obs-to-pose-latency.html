@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PEAR 单卡观测到执行延迟</title><style>
+:root{color-scheme:light;--ink:#172520;--muted:#486056;--edge:#cfdfd8;--wash:#f0f7f4;--accent:#10634c}
+*{box-sizing:border-box}body{margin:0;background:#fff;color:var(--ink);font:16px/1.65 system-ui,sans-serif}
+main{max-width:1060px;padding:42px 24px 72px;margin:auto}h1{font-size:clamp(28px,5vw,46px);line-height:1.2;margin:0 0 14px}h2{margin-top:2.2em;line-height:1.3}h3{margin-bottom:0}p{margin:0 0 1em}
+a{color:var(--accent)}.lead{color:var(--muted);max-width:78ch}.note{background:var(--wash);padding:14px 18px;border-left:4px solid var(--accent)}
+.table{overflow:auto;margin:1em 0 1.5em}table{border-collapse:collapse;width:100%;min-width:430px;text-align:left}
+caption{text-align:left;color:var(--muted);margin-bottom:.45em}td,th{padding:8px 12px;border-bottom:1px solid var(--edge);vertical-align:top}
+thead, tr.module{background:var(--wash)}th[scope=row]{font-weight:500}tr.module th{font-weight:700}
+.child th{padding-left:26px;color:var(--muted)}td{font-variant-numeric:tabular-nums}
+.nested th{padding-left:48px}
+.included-label{display:inline-block;margin-right:.45em;padding:0 .35em;border:1px solid var(--edge);border-radius:4px;font-size:.78em;white-space:nowrap}
+.cell-note{display:block;color:var(--muted);font-size:.8em;line-height:1.4;margin-top:.2em}
+code,pre{font-family:ui-monospace,monospace;font-size:.9em}details{border-bottom:1px solid var(--edge);padding:.75em 0}
+summary{cursor:pointer;font-weight:650}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+@media print{main{padding:0;max-width:none}h2{break-after:avoid}table{break-inside:avoid}}
+</style></head><body><main>
+<h1>PEAR 单卡观测到执行延迟</h1>
+<p class="lead">一张 H20，TP=1，单闭环，LIBERO Spatial task 0。计时从 agent 收到首组真实相机图像开始，到首个可执行末端目标、首条仿真控制指令和动作完成，模型加载与环境冷启动另行说明。</p>
+<p class="note"><strong>图像到首个可执行 pose 的中位数为 108.896 秒。</strong> 三个布局都收到了动作指令，第一段运动都到位。完整首轮响应等待中位数为 104.226 秒，JSON 解析之后的场景重新打开中位数为 4.577 秒，布局 1 从首条指令到运动结束用了 0.316 秒。</p>
+<p>样本是每局的首个动作。首轮分别生成 1,744、2,687 和 3,956 个 token，包含 <code>xhigh</code> 的思考。前一份补测对多轮生成取中位数，所以不能直接用那个数字代表首轮。</p>
+<p>PEAR 的布局 0、1 各跑完六个诊断轮次。布局 2 完成五次动作后，结束了仍在生成的额外一轮。三个布局的首动作和后续图像均已完整采集，表中首动作指标取自这些完整样本。</p>
+<h2>端到端结果</h2>
+<div class="table"><table><caption>首个真实执行动作的延迟，单位秒</caption><thead><tr><th scope="col">指标</th><th scope="col">PEAR</th></tr></thead><tbody><tr class="module"><th scope="row">观测 → 首个可执行末端 pose</th><td>108.896（n=3）</td></tr><tr class="module"><th scope="row">观测 → 首条原生控制指令</th><td>108.898（n=3）</td></tr><tr class="module"><th scope="row">观测 → 首次运动结束</th><td>109.213（n=3）</td></tr><tr class="module"><th scope="row">观测 → 可关联的下一帧</th><td>110.080（n=3）</td></tr></tbody></table></div>
+<h2>分层耗时</h2>
+<p>以「收到图像 → 首个可执行 pose」排序，取中位的布局 1。每列从收到首帧的 0 秒开始，主数字是阶段用时，小字是起止时刻。缩进表示包含关系。主阶段含工具间的调度与传递开销，子项可留有未单列的间隔。</p>
+<div class="table"><table><caption>布局 1 按实际执行顺序展开，单位秒</caption><thead><tr><th scope="col">阶段</th><th scope="col">PEAR · 布局 1</th></tr></thead><tbody>
+<tr class="module"><th scope="row">观测 → 首轮完整响应</th><td>104.303<small class="cell-note">0.000 → 104.303</small></td></tr>
+<tr class="child"><th scope="row">观测准备 → 提交请求</th><td>0.077<small class="cell-note">0.000 → 0.077</small></td></tr>
+<tr class="child"><th scope="row">提交 → 完整工具调用</th><td>104.226<small class="cell-note">0.077 → 104.303</small></td></tr>
+<tr class="child nested"><th scope="row"><span class="included-label">包含</span>提交 → 首个输出</th><td>0.660<small class="cell-note">0.077 → 0.736</small></td></tr>
+<tr class="child nested"><th scope="row"><span class="included-label">包含</span>首个输出 → 完整工具调用</th><td>103.567<small class="cell-note">0.736 → 104.303</small></td></tr>
+<tr class="module"><th scope="row">首轮完整响应 → 可执行 pose</th><td>4.593<small class="cell-note">104.303 → 108.896</small></td></tr>
+<tr class="child"><th scope="row">首轮工具调用解析</th><td>0.013<small class="cell-note">104.303 → 104.316</small></td></tr>
+<tr class="child"><th scope="row">场景打开／复位</th><td>4.577<small class="cell-note">104.318 → 108.895</small></td></tr>
+<tr class="child"><th scope="row">历史重放处理（本轮 0 步）</th><td>&lt;0.001<small class="cell-note">108.895 → 108.895</small></td></tr>
+<tr class="child"><th scope="row">目标位姿换算</th><td>&lt;0.001<small class="cell-note">108.895 → 108.896</small></td></tr>
+<tr class="module"><th scope="row">观测 → pose 小计</th><td>108.896<small class="cell-note">0.000 → 108.896</small></td></tr>
+<tr class="module"><th scope="row">目标 pose → 首条原生控制指令</th><td>0.002<small class="cell-note">108.896 → 108.898</small></td></tr>
+<tr class="module"><th scope="row">首条控制指令 → 本次运动结束</th><td>0.316<small class="cell-note">108.898 → 109.213</small></td></tr>
+<tr class="module"><th scope="row">运动结束 → 可关联的下一帧</th><td>0.867<small class="cell-note">109.213 → 110.080</small></td></tr>
+<tr class="child"><th scope="row">仿真重新渲染</th><td>0.369<small class="cell-note">109.214 → 109.583</small></td></tr>
+<tr class="child"><th scope="row">渲染结束 → 场景关闭</th><td>0.324<small class="cell-note">109.583 → 109.907</small></td></tr>
+<tr class="child"><th scope="row">场景关闭 → 收到下一帧</th><td>0.173<small class="cell-note">109.907 → 110.080</small></td></tr>
+<tr class="module"><th scope="row">观测 → 下一帧合计</th><td>110.080<small class="cell-note">0.000 → 110.080</small></td></tr>
+</tbody></table></div>
+<p>PEAR 的首 token 是 vLLM 内部指标。Fast-RUA 的首个内容片段是客户端收到的首段文本或 Python 参数，包含 HTTP 及工具解析器缓冲。两者都适合解释各自模型等待，跨项目重点比较获取完整工具调用和末端目标的墙钟。</p>
+<h2>逐局测量</h2>
+<div class="table"><table><caption>PEAR 首次动作逐局取样，单位秒</caption><thead><tr><th scope="col">布局</th><th scope="col">到 pose</th><th scope="col">到首条控制</th><th scope="col">到运动结束</th><th scope="col">到下一帧</th><th scope="col">模型轮次</th><th scope="col">首轮输出 token</th><th scope="col">首轮思考 token</th><th scope="col">仿真步数</th><th scope="col">控制结果</th></tr></thead><tbody><tr class="module"><th scope="row">布局 0</th><td>78.849</td><td>78.850</td><td>79.120</td><td>79.925</td><td>1</td><td>1744</td><td>1686</td><td>11</td><td>到位</td></tr><tr class="module"><th scope="row">布局 1</th><td>108.896</td><td>108.898</td><td>109.213</td><td>110.080</td><td>1</td><td>2687</td><td>2629</td><td>14</td><td>到位</td></tr><tr class="module"><th scope="row">布局 2</th><td>160.592</td><td>160.593</td><td>160.863</td><td>161.613</td><td>1</td><td>3956</td><td>3898</td><td>13</td><td>到位</td></tr></tbody></table></div>
+<h2>测量边界与环境</h2>
+<ul>
+<li>首个可执行目标以实际进入仿真控制为准。Fast-RUA 排除 dry run 和被拒动作，时间回溯到生成该有效命令的末端位姿时刻。PEAR 在控制器把增量变成绝对位置和四元数时记录目标。</li>
+<li>Fast-RUA 的首轮返回可能只是感知代码。提前结束计时会漏掉 Python、分割、几何、额外模型轮次。其 <a href="https://arxiv.org/html/2612.06021#S4.SS2">论文 §4.2</a> 用提交观测至完整调用衡量单轮延迟。</li>
+<li>两边使用同一 H20 串行运行，并用 CPU Mesa/llvmpipe 渲染。Fast-RUA 的 SAM3 与推理共享同一 H20，工具时间包含真实感知调用。两条策略保留各自原生提示、观测内容与控制逻辑。</li>
+<li>两套 LIBERO 安装中，任务 BDDL 的 SHA-256 一致，布局 0–2 的初始状态数组也完全一致。任务文案、相机观测和复位细节由各自 harness 生成，结果反映两套系统的原生链路。</li>
+<li>PEAR 每个动作重新打开场景并重放已执行的底层指令。Fast-RUA 保持场景，在同一环境用可达性检查、轨迹规划与控制执行命令。比较首次动作时，PEAR 历史长度为零。</li>
+<li>Fast-RUA 需要显式请求后续图片，随后若有另一段运动先发生，该帧无法单独归到首次运动。表中缺失值保留为空。运动结束指控制器完成或停止，控制结果另列。抽样规模用于耗时剖析。</li>
+</ul>
+<details open><summary>PEAR 运行配置</summary>
+<ul>
+<li>代码基线 <code>2d94e44</code>，checkpoint <code>mit-han-lab/Qwen3.8-27B-PEAR@65176e435e5f</code>。BF16，thinking <code>xhigh</code>，温度 1.0，TP=1，最大上下文 32,768，并发序列上限 1。</li>
+<li>vLLM 0.32.0 / CUDA 12.9，驱动 560.35.03。运行兼容的 eager 路径，<code>--latency-only</code> 关闭训练用的 top-32 logprobs 和张量落盘。NVML 每 2 秒取样，诊断轮次中设备显存观察到 86,976 MiB。每局生成最多 6 个模型轮次，保留原始动作与仿真结果供核对。</li>
+<li>每局独立加载模型，首轮计时开始于真实图像到达。模型权重加载与初始场景创建单列；未在首轮计时区间插入人工预热。</li>
+<li>LIBERO 使用原生 512×512 双视角与机器人状态；仿真为此前已验证的 CPU Mesa 运行环境。相关启动和依赖见 <a href="pear-segmented-profile.html">PEAR 分段报告</a>。</li>
+</ul>
+<pre><code>VLLM_USE_FLASHINFER_SAMPLER=0 CUDA_VISIBLE_DEVICES=0 POSE_LATENCY_LOG=pear-trial-0.jsonl \
+  python scripts/profile/closed_loop_rollout.py --weights "$PEAR_WEIGHTS" \
+  --engine vllm --latency-only --context 32768 --turn-limit 6 \
+  --output pear-trial-0 --seed 0 --location local-cpu \
+  --env '{"suite":"libero_spatial","task_id":0,"trial_id":0}' \
+  -- bash scripts/profile/closed_loop_sim.sh libero pear-trial-0-env/simulator.log</code></pre>
+<p>根据布局编号替换 <code>--seed</code>、<code>trial_id</code> 与输出目录。<code>LIBERO_WORK</code> 指向包含 LIBERO Python 环境和 Mesa 的目录。</p>
+</details><details><summary>只执行 3 cm 相对位移的仿真探针</summary>
+<p>布局 0 中，两套控制器分别从各自初始末端位置向上移动 3 cm 并保持原生的初始方向。Fast-RUA 用 <code>robot.goto(by=(0,0,0.03))</code>，PEAR 用 <code>arm.z=3</code> 的增量命令。两次均到位。Fast-RUA 从首条控制指令到运动结束为 0.168 秒、10 步，PEAR 为 0.132 秒、5 步。这个探针没有模型推理，动作长度匹配，目标坐标和控制器实现仍沿用各自栈。</p></details>
+</main></body></html>
